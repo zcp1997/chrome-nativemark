@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -29,10 +28,9 @@ import {
   type SearchIndex,
   type SearchResultItem,
 } from '../search/engine';
-import type { GraphemeRange } from '../search/normalize';
 import type { PhoneticsStatus } from '../search/phonetics';
-import { Favicon } from './Favicon';
-import { FolderTypeIcon, SearchIcon } from './icons';
+import { SearchIcon } from './icons';
+import { SearchResults, type OptionHandlers } from './SearchResults';
 
 const PAGE_SIZE = 50;
 const NO_FOLDERS: readonly FolderResult[] = [];
@@ -63,6 +61,8 @@ export interface SearchDialogProps {
   readonly phoneticsStatus: PhoneticsStatus;
   readonly activeFolder: FolderEntry | null;
   readonly invalidatedIds: ReadonlySet<string>;
+  /** The first bookmark read failed (no snapshot yet): the empty state must say so, not "no results". */
+  readonly bookmarksLoadFailed: boolean;
   /** Matches BookmarkCard's silent-delete contract: show red stale visual ONLY on actual refreshError */
   readonly showStaleBadge: boolean;
   /** Revision of the live (synchronously mirrored) snapshot. */
@@ -79,43 +79,6 @@ interface UserSelection {
   readonly queryId: number;
 }
 
-function HighlightedText({
-  text,
-  ranges,
-}: {
-  readonly text: string;
-  readonly ranges: readonly GraphemeRange[];
-}) {
-  if (!text || ranges.length === 0) return <>{text}</>;
-
-  const nodes: Array<{ key: string; content: string; mark: boolean }> = [];
-  let cursor = 0;
-
-  for (let i = 0; i < ranges.length; i++) {
-    const r = ranges[i]!;
-    const start = Math.max(cursor, Math.min(text.length, r.start));
-    const end = Math.max(start, Math.min(text.length, r.end));
-    if (start > cursor) {
-      nodes.push({ key: `t-${i}-${cursor}`, content: text.slice(cursor, start), mark: false });
-    }
-    if (end > start) {
-      nodes.push({ key: `m-${i}-${start}`, content: text.slice(start, end), mark: true });
-    }
-    cursor = Math.max(cursor, end);
-  }
-  if (cursor < text.length) {
-    nodes.push({ key: `t-end-${cursor}`, content: text.slice(cursor), mark: false });
-  }
-
-  return (
-    <>
-      {nodes.map((n) =>
-        n.mark ? <mark key={n.key}>{n.content}</mark> : <Fragment key={n.key}>{n.content}</Fragment>,
-      )}
-    </>
-  );
-}
-
 export function SearchDialog({
   open,
   openNonce,
@@ -125,6 +88,7 @@ export function SearchDialog({
   phoneticsStatus,
   activeFolder,
   invalidatedIds,
+  bookmarksLoadFailed,
   showStaleBadge,
   getLiveRevision,
   isFolderLive,
@@ -473,12 +437,23 @@ export function SearchDialog({
   const handleLoadMore = useCallback(() => {
     const nextCount = Math.min(results.length, visibleCount + PAGE_SIZE);
     setVisibleCount(nextCount);
-    // Advance selection into the newly revealed slice so Enter never activates an item from page 1
-    const newlyEnabled = results.slice(visibleCount, nextCount).find((r) => !isItemDisabled(r));
-    if (newlyEnabled) selectByUser(linkKey(newlyEnabled.link.id));
+    // Advance selection into the newly revealed slice when it has an openable item. If every new item is
+    // disabled, keep the current (highlighted) selection and say so, since it may now be out of view.
+    const revealed = results.slice(visibleCount, nextCount);
+    const newlyEnabled = revealed.find((r) => !isItemDisabled(r));
+    if (newlyEnabled) {
+      selectByUser(linkKey(newlyEnabled.link.id));
+    } else if (revealed.length > 0) {
+      clearPending();
+      setStatusNote(
+        selectedKey
+          ? `新加载的 ${revealed.length} 条结果均不可打开，仍保留原选中项。`
+          : `新加载的 ${revealed.length} 条结果均不可打开。`,
+      );
+    }
     // Restore focus to #q so unmounting #loadMoreBtn never drops focus to document.body
     inputRef.current?.focus({ preventScroll: true });
-  }, [results, visibleCount, isItemDisabled, selectByUser]);
+  }, [results, visibleCount, isItemDisabled, selectByUser, clearPending, selectedKey]);
 
   const describeSelection = useCallback(
     (key: SearchOptionKey | null): EnterSelection => {
@@ -539,6 +514,8 @@ export function SearchDialog({
       if (ev.key === 'Enter') {
         ev.preventDefault();
         if (ev.repeat) return;
+        // Bookmarks not read yet (or the first read failed): nothing to open, and no pinyin note to show
+        if (!snapshot || !searchIndex) return;
         const inBackground = isMac ? ev.metaKey : ev.ctrlKey;
 
         if (pendingEnterRef.current) {
@@ -577,6 +554,8 @@ export function SearchDialog({
       describeSelection,
       clearPending,
       showPinyinNote,
+      snapshot,
+      searchIndex,
     ],
   );
 
@@ -603,12 +582,21 @@ export function SearchDialog({
     activateKey(key, true);
   };
 
+  const optionHandlers: OptionHandlers = {
+    onMouseDown: handleOptionMouseDown,
+    onClick: handleOptionClick,
+    onAuxClick: handleOptionAuxClick,
+    onDisabledActivate: clearPending,
+  };
+
   const activeDescendantId = open && selectedKey && selectedRendered ? optionDomId(selectedKey) : undefined;
   const remainingCount = Math.max(0, results.length - visibleCount);
   const fuzzyCount = useMemo(() => results.filter((r) => r.matchedByFuzzy).length, [results]);
   const hasAnyResult = visibleResults.length > 0 || folderResults.length > 0;
 
   const defaultStatusText = useMemo(() => {
+    // No index yet: the empty state explains it; never show a pinyin note that would contradict a failed read
+    if (!snapshot || !searchIndex) return bookmarksLoadFailed ? '读取书签失败' : '正在读取书签…';
     if (!query.trim()) {
       const scopeDesc =
         effectiveScope === 'current' && activeFolder
@@ -635,6 +623,9 @@ export function SearchDialog({
     const paged = remainingCount > 0 ? `${base}（当前显示前 ${visibleResults.length} 条）` : base;
     return `${paged}${folderSuffix}`;
   }, [
+    snapshot,
+    searchIndex,
+    bookmarksLoadFailed,
     query,
     effectiveScope,
     activeFolder,
@@ -649,75 +640,6 @@ export function SearchDialog({
 
   const scopeButtonText =
     effectiveScope === 'current' && activeFolder ? `仅 ${activeFolder.disambiguatedLabel}` : '全部书签';
-
-  const renderLinkOption = (item: SearchResultItem) => {
-    const info = item.link.urlInfo;
-    const key = linkKey(item.link.id);
-    const stale = invalidatedIds.has(item.link.id);
-    const showStaleVisual = stale && showStaleBadge;
-    const functionallyDisabled = !info.canOpen || stale;
-    const visuallyDisabled = !info.canOpen || showStaleVisual;
-    const selected = !functionallyDisabled && selectedKey === key;
-
-    // Untitled bookmarks show hostLabel on line 1 and safePath on line 2 (host / port never duplicated)
-    const primaryRanges = item.link.isUntitled ? item.hostRanges : item.titleRanges;
-    const secondaryHostText = item.link.isUntitled ? info.safePath : info.hostLabel;
-    const secondaryHostRanges = item.link.isUntitled ? [] : item.hostRanges;
-
-    return (
-      <div
-        key={item.link.id}
-        id={optionDomId(key)}
-        role="option"
-        className={`opt${visuallyDisabled ? ' is-visually-disabled' : ''}`}
-        aria-selected={selected}
-        aria-disabled={functionallyDisabled ? 'true' : undefined}
-        data-search-id={item.link.id}
-        data-stale={stale ? '1' : undefined}
-        onMouseDown={handleOptionMouseDown}
-        onClick={(ev) => {
-          if (functionallyDisabled) clearPending();
-          else handleOptionClick(ev, key);
-        }}
-        onAuxClick={(ev) => {
-          if (ev.button === 1) ev.preventDefault();
-          if (functionallyDisabled) clearPending();
-          else handleOptionAuxClick(ev, key);
-        }}
-      >
-        <Favicon title={item.link.title} urlInfo={info} eager />
-        <div className="opt-copy">
-          <div className="opt-title clip">
-            <HighlightedText text={item.link.displayTitle} ranges={primaryRanges} />
-          </div>
-          <div className="opt-sub">
-            {secondaryHostText && (
-              <span className="clip">
-                <HighlightedText text={secondaryHostText} ranges={secondaryHostRanges} />
-              </span>
-            )}
-            {item.pathStr && (
-              <span className="opt-path clip">
-                <HighlightedText text={item.pathStr} ranges={item.pathRanges} />
-              </span>
-            )}
-            {item.link.isUntitled && <span className="badge">无标题</span>}
-            {showStaleVisual ? (
-              <span className="badge warn">已变更</span>
-            ) : (
-              <>
-                {info.tier === 'internal-allow' && <span className="badge">内部页</span>}
-                {info.tier === 'file' && <span className="badge">本地</span>}
-                {info.tier === 'blocked' && <span className="badge warn">已禁用</span>}
-              </>
-            )}
-            {item.matchedByAlias && <span className="opt-reason">别名</span>}
-            {item.matchedByFuzzy && <span className="opt-reason">近似</span>}
-          </div>
-        </div>
-      </div>
-    );
-  };
 
   return (
     <dialog
@@ -750,7 +672,7 @@ export function SearchDialog({
           placeholder="输入关键词、拼音、首字母、端口、别名或目录名…"
           aria-label="搜索书签"
           role="combobox"
-          aria-expanded={open}
+          aria-expanded={open && hasAnyResult}
           aria-controls="results"
           aria-autocomplete="list"
           aria-activedescendant={activeDescendantId}
@@ -792,70 +714,19 @@ export function SearchDialog({
       </div>
 
       <div ref={resultsWrapRef} className="results-wrap">
-        <div id="results" role="listbox" aria-label="搜索结果" hidden={!hasAnyResult}>
-          {folderResults.length > 0 && (
-            <div role="group" aria-label="目录" className="opt-group" id="folderResults">
-              <div className="opt-group-label" aria-hidden="true">
-                目录
-              </div>
-              {folderResults.map((fr) => {
-                const key = folderKey(fr.folder.id);
-                return (
-                  <div
-                    key={fr.folder.id}
-                    id={optionDomId(key)}
-                    role="option"
-                    className="opt opt-folder"
-                    aria-selected={selectedKey === key}
-                    data-search-folder-id={fr.folder.id}
-                    onMouseDown={handleOptionMouseDown}
-                    onClick={(ev) => handleOptionClick(ev, key)}
-                    onAuxClick={(ev) => handleOptionAuxClick(ev, key)}
-                  >
-                    <span className="fav is-folder" aria-hidden="true">
-                      <FolderTypeIcon folderType={fr.folder.folderType} />
-                    </span>
-                    <div className="opt-copy">
-                      <div className="opt-title clip">
-                        <HighlightedText text={fr.folder.disambiguatedLabel} ranges={fr.labelRanges} />
-                      </div>
-                      <div className="opt-sub">
-                        {fr.pathStr && <span className="opt-path clip">{fr.pathStr}</span>}
-                        <span className="opt-reason">目录</span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {visibleResults.length > 0 && (
-            <div role="group" aria-label="书签" className="opt-group">
-              {folderResults.length > 0 && (
-                <div className="opt-group-label" aria-hidden="true">
-                  书签
-                </div>
-              )}
-              {visibleResults.map(renderLinkOption)}
-            </div>
-          )}
-        </div>
-
-        {!hasAnyResult && (
-          <div className="cmd-empty">
-            {query.trim()
-              ? '没有找到匹配的书签，试试换个关键词、拼音首字母或切换为「全部书签」。'
-              : '当前范围内暂无书签。'}
-          </div>
-        )}
-
-        {remainingCount > 0 && (
-          <div className="load-more-wrap">
-            <button id="loadMoreBtn" type="button" className="load-more-btn" onClick={handleLoadMore}>
-              加载更多结果（剩余 {remainingCount} 条）
-            </button>
-          </div>
-        )}
+        <SearchResults
+          folderResults={folderResults}
+          visibleResults={visibleResults}
+          selectedKey={selectedKey}
+          invalidatedIds={invalidatedIds}
+          showStaleBadge={showStaleBadge}
+          handlers={optionHandlers}
+          hasAnyResult={hasAnyResult}
+          bookmarksState={snapshot && searchIndex ? 'ready' : bookmarksLoadFailed ? 'failed' : 'loading'}
+          query={query}
+          remainingCount={remainingCount}
+          onLoadMore={handleLoadMore}
+        />
       </div>
 
       <div className="cmd-foot">

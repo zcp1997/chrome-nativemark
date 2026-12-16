@@ -15,6 +15,8 @@ export interface FolderActions {
   readonly isMac: boolean;
   readonly onNavigateFolder: (folderId: string) => void;
   readonly onToggleSection: (sectionKey: string) => void;
+  /** Alt+click on a section toggle: every section of the current folder takes the clicked target state. */
+  readonly onSetSectionsCollapsed: (sectionKeys: readonly string[], collapsed: boolean) => void;
   readonly onOpenInternal: (item: LinkEntry, inBackgroundTab: boolean) => void;
   readonly onCopyUrl: (item: LinkEntry) => void;
   readonly onOpenManager: (folderId: string, inBackgroundTab: boolean) => void;
@@ -118,6 +120,18 @@ function FolderHeading({
   );
 }
 
+/** Plain click toggles one section; Alt+click applies the clicked target state to every section of the folder. */
+function toggleSectionClick(
+  ev: MouseEvent<HTMLButtonElement>,
+  key: string,
+  collapsed: boolean,
+  allSectionKeys: readonly string[],
+  actions: FolderActions,
+) {
+  if (ev.altKey) actions.onSetSectionsCollapsed(allSectionKeys, !collapsed);
+  else actions.onToggleSection(key);
+}
+
 function LinkGrid({
   snapshot,
   links,
@@ -157,6 +171,7 @@ const ChildSection = memo(function ChildSection({
   parentId,
   section,
   collapsed,
+  allSectionKeys,
   invalidatedIds,
   showStaleBadge,
   actions,
@@ -165,6 +180,7 @@ const ChildSection = memo(function ChildSection({
   readonly parentId: string;
   readonly section: FolderSectionProjection;
   readonly collapsed: boolean;
+  readonly allSectionKeys: readonly string[];
   readonly invalidatedIds: ReadonlySet<string>;
   readonly showStaleBadge: boolean;
   readonly actions: FolderActions;
@@ -185,6 +201,11 @@ const ChildSection = memo(function ChildSection({
             <span className="clip">{folder.displayTitle}</span>
             <ChevronRightIcon />
           </button>
+          {directLinks.length > 0 && (
+            <span className="count-badge" title={`直属书签 ${directLinks.length} 个`} aria-hidden="true">
+              {directLinks.length}
+            </span>
+          )}
         </h2>
         <ManagerButton
           folder={folder}
@@ -198,7 +219,7 @@ const ChildSection = memo(function ChildSection({
           className="sec-toggle"
           aria-expanded={!collapsed}
           aria-label={`${collapsed ? '展开' : '折叠'} ${folder.disambiguatedLabel}`}
-          onClick={() => actions.onToggleSection(secKey)}
+          onClick={(ev) => toggleSectionClick(ev, secKey, collapsed, allSectionKeys, actions)}
         >
           <ChevronRightIcon />
         </button>
@@ -208,18 +229,25 @@ const ChildSection = memo(function ChildSection({
         <>
           {subFolders.length > 0 && (
             <div className="sub-strip">
-              {subFolders.map((sf) => (
-                <button
-                  key={sf.id}
-                  type="button"
-                  className="sub-chip"
-                  data-folder-id={sf.id}
-                  onClick={() => actions.onNavigateFolder(sf.id)}
-                >
-                  <FolderIcon />
-                  <span className="clip">{sf.displayTitle}</span>
-                </button>
-              ))}
+              {subFolders.map((sf) => {
+                const total = sf.linkEnd - sf.linkStart;
+                return (
+                  <button
+                    key={sf.id}
+                    type="button"
+                    className="sub-chip"
+                    data-folder-id={sf.id}
+                    aria-label={`${sf.disambiguatedLabel}，共含书签 ${total} 个`}
+                    onClick={() => actions.onNavigateFolder(sf.id)}
+                  >
+                    <FolderIcon />
+                    <span className="clip">{sf.displayTitle}</span>
+                    <span className="count-badge" title={`共含书签 ${total} 个`} aria-hidden="true">
+                      {total}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -257,6 +285,14 @@ export function FolderView({
 }: FolderViewProps) {
   const breadcrumbChain = useMemo(() => getFolderChain(snapshot, activeFolderId), [snapshot, activeFolderId]);
   const groupedView = useMemo(() => getGroupedFolderView(snapshot, activeFolderId), [snapshot, activeFolderId]);
+  // Every collapsible section of the current folder, for Alt+click (stable per view so sections stay memoized)
+  const allSectionKeys = useMemo(() => {
+    if (!groupedView) return [];
+    const id = groupedView.folder.id;
+    const keys = groupedView.directLinks.length > 0 ? [`direct:${id}`] : [];
+    for (const section of groupedView.childSections) keys.push(`folder:${id}:${section.folder.id}`);
+    return keys;
+  }, [groupedView]);
 
   if (!groupedView) {
     return (
@@ -315,7 +351,7 @@ export function FolderView({
                     className="sec-toggle"
                     aria-expanded={!directCollapsed}
                     aria-label={`${directCollapsed ? '展开' : '折叠'} ${current.disambiguatedLabel}`}
-                    onClick={() => actions.onToggleSection(directKey)}
+                    onClick={(ev) => toggleSectionClick(ev, directKey, directCollapsed, allSectionKeys, actions)}
                   >
                     <ChevronRightIcon />
                   </button>
@@ -343,6 +379,7 @@ export function FolderView({
               parentId={current.id}
               section={section}
               collapsed={collapsedSections.has(`folder:${current.id}:${section.folder.id}`)}
+              allSectionKeys={allSectionKeys}
               invalidatedIds={invalidatedIds}
               showStaleBadge={showStaleBadge}
               actions={actions}

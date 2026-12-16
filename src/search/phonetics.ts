@@ -17,6 +17,10 @@ export interface PhoneticRun {
   readonly fullCharRawRanges: readonly GraphemeRange[];
   /** Start offsets in `full` where each Hanzi syllable begins (for syllable-boundary matching) */
   readonly syllableStarts: ReadonlySet<number>;
+  /** Per-Hanzi syllables of this run (e.g. ["xiao", "hong", "shu"]), kept for mixed full/initial input */
+  readonly syllables: readonly string[];
+  /** Raw grapheme range of each entry in `syllables` */
+  readonly syllableRawRanges: readonly GraphemeRange[];
 }
 
 export interface PhoneticField {
@@ -156,6 +160,8 @@ export function buildPhoneticField(
     let full = '';
     const fullCharRawRanges: GraphemeRange[] = [];
     const syllableStarts = new Set<number>();
+    const runSyllables: string[] = [];
+    const syllableRawRanges: GraphemeRange[] = [];
 
     const combinedStartOffset = combinedInitials.length;
     let addedToRun = false;
@@ -179,6 +185,8 @@ export function buildPhoneticField(
       initialByGraphemeStart.set(g.start, syl[0]!);
 
       syllableStarts.add(full.length);
+      runSyllables.push(syl);
+      syllableRawRanges.push(range);
       full += syl;
       for (let k = 0; k < syl.length; k++) {
         fullCharRawRanges.push(range);
@@ -192,6 +200,8 @@ export function buildPhoneticField(
         full,
         fullCharRawRanges,
         syllableStarts,
+        syllables: runSyllables,
+        syllableRawRanges,
       });
     }
   }
@@ -308,4 +318,66 @@ export function matchPhoneticField(
   }
 
   return null;
+}
+
+/** Upper bounds for mixed full / initial input. */
+export const MIXED_PINYIN_MAX_TOKEN = 64;
+export const MIXED_PINYIN_MAX_SYLLABLES = 32;
+
+/**
+ * Mixed full-pinyin + initials input inside ONE contiguous Hanzi run (e.g. `xiaohs` / `xhshu` -> 小红书,
+ * `txyun` / `tengxy` -> 腾讯云). Starting at any syllable boundary, each consecutive syllable is consumed
+ * either as its full spelling or as its initial; the LAST consumed syllable may also be a proper prefix of
+ * >= 2 letters. A match needs at least one full (or >= 2-letter prefix) syllable AND at least one initial,
+ * so pure initials / pure full pinyin stay with their own (higher) rules. Pure lowercase Latin tokens only;
+ * at most 32 syllables per match window.
+ *
+ * Title-only by design: deliberately NOT part of the shared `matchPhoneticField`, which also serves
+ * folder names and folder paths.
+ */
+export function matchMixedPinyin(token: string, field: PhoneticField | null): readonly GraphemeRange[] | null {
+  if (!field || token.length < 3 || token.length > MIXED_PINYIN_MAX_TOKEN || !/^[a-z]+$/.test(token)) return null;
+
+  for (const run of field.runs) {
+    const syls = run.syllables;
+    if (syls.length < 2) continue;
+    for (let start = 0; start < syls.length; start++) {
+      if (syls[start]![0] !== token[0]) continue;
+      const consumed = matchMixedFrom(token, syls, start);
+      if (consumed > 0) return run.syllableRawRanges.slice(start, start + consumed);
+    }
+  }
+  return null;
+}
+
+/** Returns the number of syllables consumed from `start` (0 = no match). Memoized DFS over (pos, syllable, flags). */
+function matchMixedFrom(token: string, syls: readonly string[], start: number): number {
+  const end = Math.min(syls.length, start + MIXED_PINYIN_MAX_SYLLABLES);
+  // flags: bit0 = has full / prefix syllable, bit1 = has initial
+  const failed = new Set<number>();
+  const visit = (pos: number, i: number, flags: number): number => {
+    if (pos === token.length) return flags === 3 ? i - start : 0;
+    if (i >= end) return 0;
+    const key = (pos * 64 + (i - start)) * 4 + flags;
+    if (failed.has(key)) return 0;
+    const syl = syls[i]!;
+    const rest = token.length - pos;
+    // Full syllable (single-letter syllables count as initials only)
+    if (syl.length >= 2 && token.startsWith(syl, pos)) {
+      const r = visit(pos + syl.length, i + 1, flags | 1);
+      if (r > 0) return r;
+    }
+    // Initial
+    if (token[pos] === syl[0]) {
+      const r = visit(pos + 1, i + 1, flags | 2);
+      if (r > 0) return r;
+    }
+    // Trailing proper prefix (>= 2 letters) of the last consumed syllable
+    if (rest >= 2 && rest < syl.length && syl.startsWith(token.slice(pos)) && (flags | 1) === 3) {
+      return i + 1 - start;
+    }
+    failed.add(key);
+    return 0;
+  };
+  return visit(0, start, 0);
 }

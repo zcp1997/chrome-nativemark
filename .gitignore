@@ -8,3 +8,6 @@ playwright-report/
 test-results/
 *.log
 tests/perf/out/
+
+# Third-party favicons exported by `pnpm store:assets favicons` (not redistributed)
+store/.favicon-cache/

@@ -9,9 +9,13 @@ interface TooltipState {
 const TOOLTIP_DELAY_MS = 320;
 
 /**
- * Delegated card tooltip: shown after 320 ms only for truncated titles or disabled cards.
+ * Delegated card tooltip: shown after 320 ms only for truncated titles / meta lines or disabled cards.
  * State lives outside React so hovering cards never re-renders the folder view.
  */
+function isTruncated(node: HTMLElement | null): boolean {
+  return Boolean(node && node.scrollWidth > node.clientWidth + 1);
+}
+
 function createTooltipStore() {
   let state: TooltipState | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -35,11 +39,14 @@ function createTooltipStore() {
     if (!tile || (relatedEl instanceof Node && tile.contains(relatedEl))) return;
     hide();
 
-    const tipText = tile.dataset.tip;
-    if (!tipText) return;
-    const titleNode = tile.querySelector<HTMLElement>('.card-title');
-    const truncated = Boolean(titleNode && titleNode.scrollWidth > titleNode.clientWidth + 1);
-    if (!truncated && !tile.classList.contains('is-disabled')) return;
+    const baseText = tile.dataset.tip;
+    if (!baseText) return;
+    const titleTruncated = isTruncated(tile.querySelector<HTMLElement>('.card-title'));
+    // The secondary line only ever holds text the card already displays (host:port / safe path), never rawUrl
+    const metaText = tile.dataset.tipMeta ?? '';
+    const metaTruncated = metaText !== '' && isTruncated(tile.querySelector<HTMLElement>('.card-meta'));
+    if (!titleTruncated && !metaTruncated && !tile.classList.contains('is-disabled')) return;
+    const tipText = metaTruncated ? `${baseText}\n${metaText}` : baseText;
 
     timer = setTimeout(() => {
       timer = null;

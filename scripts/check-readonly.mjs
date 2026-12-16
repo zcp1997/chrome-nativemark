@@ -510,7 +510,10 @@ export function scanSourceForBookmarkViolations(relPath, sourceText) {
     // Rule C: Disallow computed access on globalThis/window/self for 'chrome'/'browser' or dynamic key
     if (ts.isElementAccessExpression(node) && isGlobalExpr(node.expression)) {
       const prop = getStaticPropName(node.argumentExpression);
-      if (prop && BROWSER_ROOT_NAMES.has(prop)) {
+      if (prop === null) {
+        // A key that cannot be resolved statically could name `chrome` / `browser`: reject conservatively
+        addViolation(node, 'Computed access on globalThis/window/self with a dynamic key is forbidden.');
+      } else if (BROWSER_ROOT_NAMES.has(prop)) {
         // Already checked as BrowserRootExpr above, plus explicitly disallow bracket form
         addViolation(node, `Bracket access to globalThis["${prop}"] is forbidden; use direct static property access.`);
       }

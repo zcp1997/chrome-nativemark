@@ -36,7 +36,7 @@ export function App() {
   const prefsHydrationRef = useRef(prefs.prefsHydration);
   prefsHydrationRef.current = prefs.prefsHydration;
 
-  const { syncStatus, liveSyncRef, retry, isFolderLive } = useBookmarkSync();
+  const { syncStatus, liveSyncRef, retry, isFolderLive, isSnapshotSettled } = useBookmarkSync();
   const snapshot = syncStatus.snapshot;
 
   const nav = useFolderNavigation({
@@ -46,6 +46,8 @@ export function App() {
     prefsHydration: prefs.prefsHydration,
     liveSyncRef,
     isFolderLive,
+    pruneGate: syncStatus,
+    isSnapshotSettled,
   });
   const { activeFolderId, activeFolder } = nav;
   const activeFolderIdRef = useRef(activeFolderId);
@@ -182,6 +184,7 @@ export function App() {
       isMac,
       onNavigateFolder: nav.navigateFolder,
       onToggleSection: nav.toggleSection,
+      onSetSectionsCollapsed: nav.setSectionsCollapsed,
       onOpenInternal: actions.openInternal,
       onCopyUrl: actions.copyUrl,
       onOpenManager: actions.openFolderInManager,
@@ -191,6 +194,7 @@ export function App() {
       isMac,
       nav.navigateFolder,
       nav.toggleSection,
+      nav.setSectionsCollapsed,
       actions.openInternal,
       actions.copyUrl,
       actions.openFolderInManager,
@@ -338,6 +342,7 @@ export function App() {
         phoneticsStatus={phoneticsStatus}
         activeFolder={activeFolder}
         invalidatedIds={syncStatus.invalidatedIds}
+        bookmarksLoadFailed={syncStatus.phase === 'error'}
         showStaleBadge={syncStatus.refreshError !== null}
         getLiveRevision={getLiveRevision}
         isFolderLive={isFolderLive}

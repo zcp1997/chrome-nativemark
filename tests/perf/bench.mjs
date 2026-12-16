@@ -1,17 +1,22 @@
 /* global PerformanceObserver, requestAnimationFrame, performance, MutationObserver, Event */
 /**
- * Bookmark Native local performance benchmark (DEV_PLAN v1.3 M5.0-1).
+ * Bookmark Native local performance benchmark.
  *
  * Usage:
  *   pnpm build && pnpm bench [--datasets real100,mixed1k] [--samples 30] [--dir .output/chrome-mv3] [--label baseline]
  *   (add --no-index-assert when benchmarking an older baseline build)
- *   pnpm bench:ci            # real100 + mixed1k + edge, absolute budget warnings only (never fails)
+ *   [--key-gap 120]   pause between clearing the query and the measured key (40 = rhythm-sensitivity observation)
+ *   pnpm bench:ci            # real100 + mixed1k + edge, 10 samples; report only (CI compares vs base: compare.mjs)
  *
  * Definitions:
  * - cold: every sample launches a fresh browser process on an already-seeded profile and opens chrome://newtab/ once.
  * - warm: inside one browser process, the 2nd..Nth chrome://newtab/ navigations.
  * - "first card interactive": appReady === '1', a real enabled bookmark tile exists, and elementFromPoint hits it;
  *   then two animation frames are awaited before the timestamp is taken (double-frame paint confirmation).
+ * - "first usable control" (v0.3.0): appReady === '1', the folder H1 exists, and either an enabled tile or a
+ *   section toggle is hit-testable (double frame). Unlike the first card it also completes when every section
+ *   is collapsed (persisted state), where no card is visible at all.
+ * - `--out <file>` writes the raw JSON report to a fixed path (used by the CI relative comparison).
  * Raw samples go to tests/perf/out/<label>-<timestamp>.json (git-ignored); a Markdown summary is printed.
  */
 import { execFileSync } from 'node:child_process';
@@ -46,6 +51,8 @@ const extDir = resolveExtensionDir();
 const datasetNames = getArg('--datasets', isCi ? 'real100,mixed1k' : 'real100,mixed1k').split(',');
 const samples = Number(getArg('--samples', isCi ? '10' : '30'));
 const label = getArg('--label', isCi ? 'ci' : 'local');
+const fixedOut = getArg('--out', null);
+const keyGapMs = Number(getArg('--key-gap', '120'));
 const outDir = path.resolve(process.cwd(), 'tests/perf/out');
 
 function hashBuild(dir) {
@@ -70,7 +77,7 @@ function hashBuild(dir) {
 
 /** Injected into every bench page before any app script runs. */
 function benchInitScript() {
-  window.__bn = { firstCard: null, longtasks: 0, t0: null, t1: null, tDom: null };
+  window.__bn = { firstCard: null, firstControl: null, longtasks: 0, t0: null, t1: null, tDom: null };
   try {
     new PerformanceObserver((list) => {
       window.__bn.longtasks += list.getEntries().length;
@@ -96,6 +103,28 @@ function benchInitScript() {
     requestAnimationFrame(checkFirstCard);
   };
   requestAnimationFrame(checkFirstCard);
+
+  const hits = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return Boolean(hit && el.contains(hit));
+  };
+  const checkFirstControl = () => {
+    if (document.documentElement.dataset.appReady === '1' && document.querySelector('h1.sec-title')) {
+      const tile = document.querySelector('.tile[data-bookmark-id]:not([aria-disabled="true"])');
+      const toggle = document.querySelector('main .sec-toggle');
+      if (hits(tile) || hits(toggle)) {
+        doubleFrame(() => {
+          window.__bn.firstControl = performance.now();
+        });
+        return;
+      }
+    }
+    requestAnimationFrame(checkFirstControl);
+  };
+  requestAnimationFrame(checkFirstControl);
 
   const conditions = {
     searchOpen: () =>
@@ -156,6 +185,13 @@ async function waitFirstCard(page) {
     timeout: 30000,
   });
   return page.evaluate(() => ({ firstCard: window.__bn.firstCard, longtasks: window.__bn.longtasks }));
+}
+
+async function waitFirstControl(page) {
+  await page.waitForFunction(() => window.__bn && window.__bn.firstControl !== null, undefined, {
+    timeout: 30000,
+  });
+  return page.evaluate(() => window.__bn.firstControl);
 }
 
 async function waitArmed(page) {
@@ -237,6 +273,7 @@ async function runDataset(name, executablePath, extId) {
       await page.goto('chrome://newtab/', { waitUntil: 'domcontentloaded' });
       const r = await waitFirstCard(page);
       push('coldFirstCardMs', r.firstCard);
+      push('coldFirstControlMs', await waitFirstControl(page));
       push('coldLongtasks', r.longtasks);
       const m = await readMeasures(page, 0);
       for (const [k, arr] of Object.entries(m)) {
@@ -267,6 +304,7 @@ async function runDataset(name, executablePath, extId) {
       const page = await openNewtab(ctx);
       const r = await waitFirstCard(page);
       push('warmFirstCardMs', r.firstCard);
+      push('warmFirstControlMs', await waitFirstControl(page));
 
       // Pinyin chunk must not be requested before search is opened (on-demand loading)
       const pinyinBefore = await page.evaluate(
@@ -293,6 +331,26 @@ async function runDataset(name, executablePath, extId) {
       await page.close();
     }
 
+    // Warm start with persisted state where every section of the start folder is collapsed (no card visible)
+    {
+      await keeper.evaluate(async () => {
+        const tree = await chrome.bookmarks.getTree();
+        const roots = tree[0]?.children ?? [];
+        const bar = roots.find((n) => n.folderType === 'bookmarks-bar') ?? roots[0];
+        const keys = [`direct:${bar.id}`];
+        for (const child of bar.children ?? []) if (!child.url) keys.push(`folder:${bar.id}:${child.id}`);
+        localStorage.setItem('bn_collapsed', JSON.stringify(keys));
+      });
+      for (let i = 0; i < samples; i++) {
+        const page = await openNewtab(ctx);
+        push('warmCollapsedFirstControlMs', await waitFirstControl(page));
+        // Sanity: proves the scenario is really collapsed (0 on v0.3.0+, > 0 on builds without persistence)
+        push('warmCollapsedTiles', await page.evaluate(() => document.querySelectorAll('main .tile').length));
+        await page.close();
+      }
+      await keeper.evaluate(() => localStorage.removeItem('bn_collapsed'));
+    }
+
     // Steady-state input latency (pinyin ready)
     {
       const page = await openNewtab(ctx);
@@ -314,13 +372,17 @@ async function runDataset(name, executablePath, extId) {
       push('tier1IndexBaseCount', indexCounts.base);
       push('tier1IndexPhoneticCount', indexCounts.phonetic);
       if (assertIndexContract && (indexCounts.base !== 1 || indexCounts.phonetic !== 1)) {
-        throw new Error(`[bench] index rebuild contract violated after Tier1: ${JSON.stringify(indexCounts)}`);
+        const msg = `[bench] index rebuild contract violated after Tier1: ${JSON.stringify(indexCounts)}`;
+        // CI keeps going so the full report and the comparison still get written (compare.mjs flags it)
+        if (!isCi) throw new Error(msg);
+        (result.contractViolations ??= []).push(msg);
+        console.log(`::warning::${msg}`);
       }
       for (let i = 0; i < samples; i++) {
         await page.fill('#q', '');
         // 120ms ≈ a typing interval. With a 40ms gap the result depends on frame-scheduler phase left
-        // by the bulk clear (fill), not on per-keystroke cost (see docs/perf/v0.2.0.md).
-        await page.waitForTimeout(120);
+        // by the bulk clear (fill), not on per-keystroke cost.
+        await page.waitForTimeout(keyGapMs);
         await page.evaluate(() => window.__bnArm('resultsMutated', null, 'results'));
         await page.keyboard.press('c');
         const r = await waitArmed(page);
@@ -344,7 +406,7 @@ async function runDataset(name, executablePath, extId) {
       }
 
       // Change convergence: rename the first visible bookmark
-      for (let i = 0; i < Math.min(samples, 15); i++) {
+      for (let i = 0; i < samples; i++) {
         const ms = await page.evaluate(async (iter) => {
           const tiles = document.querySelectorAll('.tile[data-bookmark-id]');
           const tile = tiles[1] ?? tiles[0];
@@ -403,13 +465,18 @@ async function runDataset(name, executablePath, extId) {
   return result;
 }
 
+/** Node-side perf files (vitest.perf.config.ts): edge synthetic model + mixed1k engine query timings. */
 function runEdge() {
   const outFile = path.join(outDir, 'edge.json');
+  const searchFile = path.join(outDir, 'search.json');
   execFileSync('pnpm', ['exec', 'vitest', 'run', '--config', 'vitest.perf.config.ts'], {
     stdio: 'inherit',
-    env: { ...process.env, BN_EDGE_OUT: outFile },
+    env: { ...process.env, BN_EDGE_OUT: outFile, BN_SEARCH_OUT: searchFile },
   });
-  return JSON.parse(fs.readFileSync(outFile, 'utf8'));
+  return {
+    ...JSON.parse(fs.readFileSync(outFile, 'utf8')),
+    search: JSON.parse(fs.readFileSync(searchFile, 'utf8')),
+  };
 }
 
 async function main() {
@@ -432,6 +499,7 @@ async function main() {
       dpr: 1,
       buildHash: hashBuild(extDir),
       samples,
+      keyGapMs,
     },
     datasets: [],
   };
@@ -454,24 +522,29 @@ async function main() {
     report.datasets.push(r);
   }
 
-  if (isCi || datasetNames.includes('edge')) {
+  // Node-side perf measures the CURRENT worktree's source, not `--dir`: run it only when asked for, so a
+  // base-build report never carries head engine numbers
+  if (datasetNames.includes('edge')) {
     report.edge = runEdge();
   }
 
   const stamp = report.createdAt.replace(/[:.]/g, '-');
   const outFile = path.join(outDir, `${label}-${stamp}.json`);
   fs.writeFileSync(outFile, JSON.stringify(report, null, 2));
+  if (fixedOut) fs.writeFileSync(path.resolve(process.cwd(), fixedOut), JSON.stringify(report, null, 2));
   const md = renderMarkdown(report);
   fs.writeFileSync(outFile.replace(/\.json$/, '.md'), md);
   process.stdout.write(`\n${md}\n[bench] raw samples: ${path.relative(process.cwd(), outFile)}\n`);
 
-  if (isCi) {
+  // Absolute budgets are calibrated on the local reference machine (docs/ARCHITECTURE.md); shared CI runners are much
+  // slower, so CI only compares against the base build on the same runner (tests/perf/compare.mjs).
+  if (!isCi) {
     for (const ds of report.datasets) {
       const budgets = BUDGETS[ds.dataset] ?? {};
       for (const [metric, limit] of Object.entries(budgets)) {
         const p95 = ds.summary[metric]?.p95;
-        if (typeof p95 === 'number' && p95 > limit * 1.2) {
-          console.log(`::warning::[bench] ${ds.dataset} ${metric} P95 ${p95.toFixed(1)} exceeds budget ${limit} by >20%`);
+        if (typeof p95 === 'number' && p95 > limit) {
+          console.log(`[bench] WARN ${ds.dataset} ${metric} P95 ${p95.toFixed(1)} exceeds local budget ${limit}`);
         }
       }
     }

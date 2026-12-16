@@ -89,6 +89,7 @@ export const BookmarkCard = memo(function BookmarkCard({
           rel="noopener noreferrer"
           data-bookmark-id={item.id}
           data-tip={tooltipText}
+          data-tip-meta={secondaryText || undefined}
         >
           {cardInner}
         </a>
@@ -98,6 +99,7 @@ export const BookmarkCard = memo(function BookmarkCard({
           className="tile is-internal"
           data-bookmark-id={item.id}
           data-tip={tooltipText}
+          data-tip-meta={secondaryText || undefined}
           onClick={handleInternalClick}
           onMouseDown={handleInternalMouseDown}
           onAuxClick={handleInternalAuxClick}
@@ -114,6 +116,7 @@ export const BookmarkCard = memo(function BookmarkCard({
           data-bookmark-id={item.id}
           data-stale={stale ? '1' : undefined}
           data-tip={tooltipText}
+          data-tip-meta={secondaryText || undefined}
         >
           {cardInner}
         </div>

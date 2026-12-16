@@ -6,7 +6,7 @@ import type { NativeBookmarkNode } from '../../src/domain/types';
 import { buildBaseSearchIndex, runBookmarkSearch } from '../../src/search/engine';
 
 /**
- * Synthetic domain-model dataset (DEV_PLAN v1.3 M5.0-1 `edge`): structures that the real
+ * Synthetic domain-model dataset (`edge`): structures that the real
  * bookmarks API cannot create (multiple same-type roots, managed roots, syncing flags) plus
  * duplicate hosts/ports/URLs, empty folders, untitled links, and blocked protocols.
  */

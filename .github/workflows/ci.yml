@@ -52,10 +52,53 @@ jobs:
       - name: Production extension E2E smoke test
         run: pnpm test:e2e
 
-      # Perf budgets: absolute-threshold warnings only (::warning::), never blocks the PR
-      - name: Perf bench (warn-only)
-        continue-on-error: true
-        run: pnpm bench:ci
+  # Perf: shared runners are far slower than the local reference machine, so absolute budgets do not apply.
+  # PRs benchmark the base branch build and this build on the same runner with the same harness and warn
+  # (::warning::) only on relative P95 regressions. Never blocks; local numbers stay the acceptance source.
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Chromium
+        run: pnpm exec playwright-core install chromium --with-deps
+
+      - name: Build head
+        run: pnpm build && cp -R .output/chrome-mv3 "$RUNNER_TEMP/head-build"
+
+      - name: Build base (pull requests)
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add "$RUNNER_TEMP/base-src" "origin/${{ github.base_ref }}"
+          cd "$RUNNER_TEMP/base-src"
+          pnpm install --frozen-lockfile
+          pnpm build
+          cp -R .output/chrome-mv3 "$RUNNER_TEMP/base-build"
+
+      - name: Bench base (pull requests)
+        if: github.event_name == 'pull_request'
+        run: node tests/perf/bench.mjs --ci --datasets real100,mixed1k --dir "$RUNNER_TEMP/base-build" --label base --out base.json --no-index-assert
+
+      - name: Bench head
+        run: node tests/perf/bench.mjs --ci --datasets real100,mixed1k,edge --dir "$RUNNER_TEMP/head-build" --label head --out head.json
+
+      - name: Compare (relative, warn-only)
+        if: github.event_name == 'pull_request'
+        run: node tests/perf/compare.mjs base.json head.json
 
   # Windows is not part of the manual signoff matrix for v0.2.0 (known risk, see CHANGELOG);
   # this smoke job only proves install + build + manifest checks + extension launch work there.

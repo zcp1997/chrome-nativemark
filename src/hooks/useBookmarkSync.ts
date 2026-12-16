@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { isFolderLiveIn } from '../domain/homeFolder';
+import type { BookmarkSnapshot } from '../domain/types';
 import { createSyncCoordinator, type SyncCoordinator, type SyncStatus } from '../sync/coordinator';
 
 const INITIAL_SYNC_STATUS: SyncStatus = {
@@ -24,6 +25,8 @@ export interface BookmarkSyncController {
   readonly retry: () => void;
   /** Exists as a folder in the live snapshot and is not invalidated by a pending removal. */
   readonly isFolderLive: (folderId: string) => boolean;
+  /** Live coordinator check that `snap` is still authoritative (see SyncCoordinator.isSnapshotSettled). */
+  readonly isSnapshotSettled: (snap: BookmarkSnapshot) => boolean;
 }
 
 export function useBookmarkSync(): BookmarkSyncController {
@@ -47,5 +50,10 @@ export function useBookmarkSync(): BookmarkSyncController {
     return isFolderLiveIn(live.snapshot, live.invalidatedIds, folderId);
   }, []);
 
-  return { syncStatus, liveSyncRef, retry, isFolderLive };
+  const isSnapshotSettled = useCallback(
+    (snap: BookmarkSnapshot) => coordRef.current?.isSnapshotSettled(snap) ?? false,
+    [],
+  );
+
+  return { syncStatus, liveSyncRef, retry, isFolderLive, isSnapshotSettled };
 }

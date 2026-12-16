@@ -98,6 +98,12 @@ export function HelpDialog({ open, isMac, onClose }: HelpDialogProps) {
         </span>
       </div>
       <div className="key-row">
+        <span>一次折叠 / 展开当前目录的全部分组</span>
+        <span>
+          <kbd>{isMac ? '⌥' : 'Alt'}</kbd> + 点击分组折叠按钮
+        </span>
+      </div>
+      <div className="key-row">
         <span>收起 / 展开侧栏</span>
         <kbd>[</kbd>
       </div>
@@ -112,7 +118,8 @@ export function HelpDialog({ open, isMac, onClose }: HelpDialogProps) {
 
       <p className="help-note">
         新标签页打开时地址栏保持原生焦点，不抢占输入。本扩展严格只读 Chrome 原生书签，零主动外部网络请求；仅放行
-        HTTP/HTTPS 与精确白名单内部页（chrome://extensions/、flags/、inspect/、bookmarks/、history/、downloads/、settings/ 七个页面的根地址）。
+        HTTP/HTTPS 与精确白名单内部页（chrome://extensions/、flags/、inspect/、bookmarks/、history/、downloads/、settings/ 七类页面的根地址，以及
+        chrome://inspect/ 的少量指定片段）。
       </p>
     </dialog>
   );

@@ -1,6 +1,6 @@
 {
   "name": "bookmark-native",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -23,6 +23,7 @@
     "test:e2e": "node tests/e2e/m1-extension.mjs",
     "verify": "pnpm typecheck && pnpm lint && pnpm check:readonly && pnpm test:unit && pnpm build && pnpm check:manifest && pnpm check:bundle && pnpm test:e2e",
     "package:release": "node scripts/package-release.mjs",
+    "store:assets": "node scripts/store-assets.mjs",
     "bench": "node tests/perf/bench.mjs",
     "bench:ci": "node tests/perf/bench.mjs --ci --datasets real100,mixed1k,edge"
   },

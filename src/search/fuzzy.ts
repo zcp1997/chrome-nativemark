@@ -6,7 +6,7 @@ export interface IndexedLatinWord {
 }
 
 /**
- * Eligible fuzzy token contract (DEV_SPEC §4.2):
+ * Eligible fuzzy token contract:
  * - Length 4..24 characters.
  * - Pure Latin alphanumeric with at least one [a-z] letter (pure numeric ports & IP addresses NEVER enter fuzzy fallback).
  */
@@ -85,34 +85,48 @@ export function osaDistanceBounded(a: string, b: string, maxDist: number): numbe
 
 export interface FuzzyMatchHit {
   readonly score: number;
+  /** Raw range in the displayed title ('title') or in urlInfo.hostLabel ('host'). */
   readonly rawRange: GraphemeRange;
+  readonly source: 'title' | 'host';
 }
 
 /**
- * Matches a single eligible Latin query token against pre-tokenized title words via bounded OSA.
- * Score is strictly bounded <= 60 (DEV_SPEC §4.2 fallback tier).
+ * Matches a single eligible Latin query token against pre-tokenized title words, then host words, via
+ * bounded OSA. Title words are tried first and only a strictly smaller distance can replace the current
+ * best, so a title word wins ties; host-word hits also score one point lower (57 / 47 vs 58 / 48) so a
+ * title hit outranks an equal-distance host hit in another bookmark.
+ * Score is strictly bounded <= 60 (fallback tier).
  */
 export function matchTokenFuzzy(
   token: string,
   words: readonly IndexedLatinWord[],
+  hostWords: readonly IndexedLatinWord[] = [],
 ): FuzzyMatchHit | null {
-  if (!isFuzzyEligibleToken(token) || words.length === 0) return null;
+  if (!isFuzzyEligibleToken(token) || (words.length === 0 && hostWords.length === 0)) return null;
 
   const maxDist = maxOsaDistanceForToken(token);
   let bestDist = maxDist + 1;
-  let bestWord: IndexedLatinWord | null = null;
+  let best: FuzzyMatchHit | null = null;
 
-  for (const w of words) {
-    if (w.word.length < 3) continue;
-    const d = osaDistanceBounded(token, w.word, Math.min(maxDist, bestDist - 1));
-    if (d < bestDist) {
-      bestDist = d;
-      bestWord = w;
+  const lists = [
+    [words, 'title'],
+    [hostWords, 'host'],
+  ] as const;
+  for (const [list, source] of lists) {
+    for (const w of list) {
       if (bestDist === 1) break;
+      if (w.word.length < 3) continue;
+      const d = osaDistanceBounded(token, w.word, Math.min(maxDist, bestDist - 1));
+      // Distance 0 = an exact word: the direct layer owns exact hits (including the ones it deliberately
+      // rejects, such as pure-TLD tokens), so fuzzy fallback never re-admits them.
+      if (d === 0) continue;
+      if (d < bestDist) {
+        bestDist = d;
+        const score = (d === 1 ? 58 : 48) - (source === 'host' ? 1 : 0);
+        best = { score, rawRange: w.rawRange, source };
+      }
     }
   }
 
-  if (!bestWord || bestDist > maxDist) return null;
-  const score = bestDist === 1 ? 58 : 48;
-  return { score, rawRange: bestWord.rawRange };
+  return best && bestDist <= maxDist ? best : null;
 }

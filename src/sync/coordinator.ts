@@ -42,6 +42,13 @@ export interface SyncCoordinatorDeps {
 export interface SyncCoordinator {
   start: (onStatus: (status: SyncStatus) => void) => () => void;
   retry: () => void;
+  /**
+   * Live check (not via the emitted status, which some invalidations do not trigger): `snap` is the
+   * committed snapshot, no invalidating event (move / remove / change / reorder / create outside an import /
+   * importEnded / reveal / retry) arrived since its read started, no read is in flight, no import is
+   * running and the last read did not fail. Used to gate lossy cleanups such as persisted UI-state pruning.
+   */
+  isSnapshotSettled: (snap: BookmarkSnapshot) => boolean;
 }
 
 const EMPTY_ID_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
@@ -81,7 +88,7 @@ function defaultAddVisibilityListener(onReveal: () => void, onHide?: () => void)
 }
 
 /**
- * Dual-sequence bookmark sync coordinator implementing DEV_SPEC.md §3.3:
+ * Dual-sequence bookmark sync coordinator:
  * - Subscribes to all 7 events BEFORE initial readTree().
  * - Tracks `invalidatedIds` with mutationSeq stamps so deleted or URL-changed bookmarks are
  *   immediately suspended on refresh failure and only cleared once a newer authoritative read commits.
@@ -116,6 +123,8 @@ export function createSyncCoordinator(deps: SyncCoordinatorDeps = {}): SyncCoord
   let mutationSeq = 0;
   let invalidateSeq = 0;
   let committedRevision = 0;
+  /** invalidateSeq captured when the committed snapshot's read started. */
+  let committedInvalidateSeq = -1;
 
   let inFlight = false;
   let inFlightMutationSeq = 0;
@@ -317,6 +326,7 @@ export function createSyncCoordinator(deps: SyncCoordinatorDeps = {}): SyncCoord
       }
 
       committedRevision += 1;
+      committedInvalidateSeq = requestInvalidateSeq;
       const nextRevision = committedRevision;
       snapshot = perfMeasureSync('bn:snapshot-build', () =>
         buildBookmarkSnapshot(rawTree, nextRevision),
@@ -497,6 +507,7 @@ export function createSyncCoordinator(deps: SyncCoordinatorDeps = {}): SyncCoord
       mutationSeq = 0;
       invalidateSeq = 0;
       committedRevision = 0;
+      committedInvalidateSeq = -1;
       inFlight = false;
       inFlightMutationSeq = 0;
       visibilityEpoch = 0;
@@ -544,6 +555,17 @@ export function createSyncCoordinator(deps: SyncCoordinatorDeps = {}): SyncCoord
         unsubscribeBookmarks?.();
         unsubscribeVisibility();
       };
+    },
+
+    isSnapshotSettled(snap) {
+      return (
+        !disposed &&
+        snap === snapshot &&
+        committedInvalidateSeq === invalidateSeq &&
+        !inFlight &&
+        !importing &&
+        refreshError === null
+      );
     },
 
     retry() {

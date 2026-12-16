@@ -1,5 +1,5 @@
 /**
- * Deterministic benchmark datasets (DEV_PLAN v1.3 M5.0-1).
+ * Deterministic benchmark datasets.
  *
  * Browser datasets are plain nested specs seeded into the bookmarks bar through
  * `chrome.bookmarks.create` inside the test context only. Every browser dataset contains the

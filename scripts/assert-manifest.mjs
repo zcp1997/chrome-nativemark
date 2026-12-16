@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { parse as parseHtml } from 'parse5';
 import { scanBuiltOutputForBookmarkWrites } from './check-readonly.mjs';
@@ -15,6 +16,62 @@ const EXPECTED_CSP_MAP = new Map([
   ['form-action', new Set(["'none'"])],
   ['frame-src', new Set(["'none'"])],
 ]);
+
+const EXPECTED_ICON_SIZES = [16, 32, 48, 128];
+
+/** `dependencies` of package.json: every one of them must appear in THIRD_PARTY_NOTICES.txt. */
+const REPO_ROOT = import.meta.url.startsWith('file:')
+  ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  : process.cwd(); // jsdom-style test environments rewrite import.meta.url
+const RUNTIME_DEPENDENCIES = Object.keys(
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).dependencies ?? {},
+);
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+
+/**
+ * PNG structural-integrity check (not a full decoder: duplicate IHDR or invalid row filters are not checked).
+ * Width/height, or null: signature, IHDR first, every chunk CRC, IEND last, and the inflated (non-interlaced)
+ * image data exactly as long as the header says, with inflation capped at that expected size.
+ */
+export function readPngSize(file) {
+  const buf = fs.readFileSync(file);
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  let pos = 8;
+  let header = null;
+  const idat = [];
+  let ended = false;
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    if (pos + 12 + len > buf.length) return null;
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (zlib.crc32(buf.subarray(pos + 4, pos + 8 + len)) !== buf.readUInt32BE(pos + 8 + len)) return null;
+    if (!header && type !== 'IHDR') return null;
+    if (type === 'IHDR') {
+      if (len !== 13) return null;
+      header = { width: data.readUInt32BE(0), height: data.readUInt32BE(4), depth: data[8], color: data[9], interlace: data[12] };
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      ended = pos + 12 + len === buf.length;
+      break;
+    }
+    pos += 12 + len;
+  }
+  if (!header || !ended || idat.length === 0 || header.interlace !== 0) return null;
+  const channels = PNG_CHANNELS[header.color];
+  if (!channels || header.depth !== 8) return null;
+  let raw;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: header.height * (1 + header.width * channels) + 1 });
+  } catch {
+    return null;
+  }
+  if (raw.length !== header.height * (1 + header.width * channels)) return null;
+  return { width: header.width, height: header.height };
+}
 
 function isInsideDir(baseDir, targetPath) {
   const resolvedBase = path.resolve(baseDir);
@@ -158,6 +215,27 @@ export function verifyManifestOutput(outDir) {
     }
   }
 
+  // Chrome Web Store: name <= 75 chars, description <= 132 chars; icons 16/32/48/128 as real PNGs of that size.
+  if (typeof manifest.name !== 'string' || !manifest.name.trim() || [...manifest.name].length > 75) {
+    errors.push(`Manifest name must be 1-75 characters, got ${JSON.stringify(manifest.name)}`);
+  }
+  if (typeof manifest.description !== 'string' || !manifest.description.trim() || [...manifest.description].length > 132) {
+    errors.push(`Manifest description must be 1-132 characters, got ${JSON.stringify(manifest.description)}`);
+  }
+  const icons = manifest.icons ?? {};
+  if (JSON.stringify(Object.keys(icons).sort()) !== JSON.stringify(EXPECTED_ICON_SIZES.map(String).sort())) {
+    errors.push(`Expected icons ${JSON.stringify(EXPECTED_ICON_SIZES)}, got ${JSON.stringify(icons)}`);
+  } else {
+    for (const size of EXPECTED_ICON_SIZES) {
+      const rel = String(icons[size]);
+      const iconPath = path.resolve(resolvedOut, rel);
+      const dims = isInsideDir(resolvedOut, iconPath) && fs.existsSync(iconPath) ? readPngSize(iconPath) : null;
+      if (!dims || dims.width !== size || dims.height !== size) {
+        errors.push(`Icon ${size} must be a ${size}x${size} PNG inside the build, got ${rel} ${JSON.stringify(dims)}`);
+      }
+    }
+  }
+
   const overrides = manifest.chrome_url_overrides;
   if (!overrides || Object.keys(overrides).length !== 1 || typeof overrides.newtab !== 'string') {
     errors.push(`Expected chrome_url_overrides to contain only "newtab", got ${JSON.stringify(overrides)}`);
@@ -181,6 +259,13 @@ export function verifyManifestOutput(outDir) {
   }
 
   parseAndVerifyCsp(manifest.content_security_policy?.extension_pages, errors);
+
+  // Third-party license notices travel with the build (MIT): one entry per runtime dependency at least
+  const noticesPath = path.join(resolvedOut, 'THIRD_PARTY_NOTICES.txt');
+  const notices = fs.existsSync(noticesPath) ? fs.readFileSync(noticesPath, 'utf8') : '';
+  for (const dep of RUNTIME_DEPENDENCIES) {
+    if (!notices.includes(`\n${dep}@`)) errors.push(`THIRD_PARTY_NOTICES.txt missing or lacks an entry for "${dep}".`);
+  }
 
   // Verify theme-init.js file exists & is non-empty
   const themeInitPath = path.join(resolvedOut, 'theme-init.js');

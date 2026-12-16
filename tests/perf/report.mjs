@@ -1,6 +1,6 @@
 /** Summary helpers for tests/perf/bench.mjs. */
 
-/** DEV_SPEC §5.1 absolute budgets (ms / MB) used only for CI warnings. */
+/** Absolute budgets (ms / MB) used only for CI warnings. */
 export const BUDGETS = {
   real100: { warmFirstCardMs: 250, coldFirstCardMs: 600, inputToPaintMs: 30 },
   mixed1k: {
@@ -36,6 +36,10 @@ const fmt = (v) => (typeof v === 'number' ? (Math.abs(v) >= 100 ? v.toFixed(0) :
 const METRIC_LABELS = {
   coldFirstCardMs: '冷启动首张卡片可交互 (ms)',
   warmFirstCardMs: '暖启动首张卡片可交互 (ms)',
+  coldFirstControlMs: '冷启动首个有效控件可操作 (ms)',
+  warmFirstControlMs: '暖启动首个有效控件可操作 (ms)',
+  warmCollapsedFirstControlMs: '暖启动·全部分组已折叠：首个有效控件可操作 (ms)',
+  warmCollapsedTiles: '全部分组已折叠场景：可见卡片数（v0.3.0 起应为 0）',
   searchOpenMs: '按 / 到输入框可输入 (ms)',
   firstPinyinQueryMs: '首次拼音查询 qtbj：完整输入 + 夹具被选中且高亮 (ms)',
   inputToDomMs: '稳态输入到结果 DOM 首次变更 (ms)',
@@ -91,6 +95,16 @@ export function renderMarkdown(report) {
       lines.push(`| ${k} | ${fmt(s.p50)} | ${fmt(s.p95)} |`);
     }
     lines.push('');
+    if (report.edge.search) {
+      lines.push(`## 引擎查询耗时（mixed1k，${report.edge.search.links} 条链接，拼音就绪，Node）`);
+      lines.push('');
+      lines.push('| 场景 | n | P50 (ms) | P95 (ms) | 最大 (ms) |');
+      lines.push('|---|---|---|---|---|');
+      for (const [k, s] of Object.entries(report.edge.search.summary ?? {})) {
+        lines.push(`| ${k} | ${s.n} | ${fmt(s.p50)} | ${fmt(s.p95)} | ${fmt(s.max)} |`);
+      }
+      lines.push('');
+    }
   }
   return lines.join('\n');
 }

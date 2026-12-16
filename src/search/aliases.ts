@@ -4,7 +4,7 @@ export interface SiteAliasRule {
 }
 
 /**
- * Curated P0 high-consensus site alias table (DEV_SPEC §0 & §4.1).
+ * Curated P0 high-consensus site alias table.
  * Matched strictly by domain suffix boundary (`hostname === rule.matchHost || hostname.endsWith('.' + rule.matchHost)`),
  * NEVER via loose `.includes()`.
  */

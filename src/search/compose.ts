@@ -1,7 +1,7 @@
 import type { FolderResult, SearchResultItem } from './engine';
 
 /**
- * UI-side composition of the two independent result sets (DEV_PLAN v1.3 M5.4-2):
+ * UI-side composition of the two independent result sets:
  * folder results (max 5, shown first under their own group) + bookmark results (paginated).
  * Bookmark search itself is untouched; this layer only decides keys and the default selection.
  */
@@ -61,7 +61,7 @@ export type EnterSelection =
   | null;
 
 /**
- * Pending-Enter rule while pinyin is still loading (DEV_PLAN v1.3 M5.2-3). Call only when phonetics are
+ * Pending-Enter rule while pinyin is still loading. Call only when phonetics are
  * pending AND the current selection was chosen automatically (a user-chosen item always opens).
  * Defers when every query word is pure ASCII letters (length >= 2) — it may be a pinyin query whose
  * real target only appears once phonetics are indexed — unless the auto selection is already confident:

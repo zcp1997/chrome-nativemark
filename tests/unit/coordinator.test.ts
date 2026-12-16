@@ -601,6 +601,76 @@ describe('dual-sequence bookmark sync coordinator (controlled clock)', () => {
     stop();
   });
 
+  it('v0.3.0 B4: isSnapshotSettled is live — a move, an import (with or without importBegan) or a failed read unsettles the committed snapshot until a newer read commits', async () => {
+    vi.useFakeTimers();
+    let emitEvent!: (ev: BookmarkChangeEvent) => void;
+    let hidden = false;
+    let fail = false;
+    const gate = { current: null as Deferred<readonly NativeBookmarkNode[]> | null };
+    const readTree = vi.fn(async () => {
+      if (gate.current) return gate.current.promise;
+      if (fail) throw new Error('outage');
+      return makeFolderTree();
+    });
+    const coord = createSyncCoordinator({
+      readTree,
+      subscribe: ({ onEvent }) => {
+        emitEvent = onEvent;
+        return () => {};
+      },
+      isHidden: () => hidden,
+      addVisibilityListener: () => () => {},
+    });
+    const statuses: SyncStatus[] = [];
+    const stop = coord.start((st) => statuses.push(st));
+    await vi.advanceTimersByTimeAsync(0);
+    const s1 = statuses.at(-1)!.snapshot!;
+    expect(coord.isSnapshotSettled(s1)).toBe(true);
+
+    // A move emits no status by itself, but the committed snapshot is stale from that moment on
+    const before = statuses.length;
+    emitEvent({ type: 'moved' });
+    expect(statuses.length).toBe(before);
+    expect(coord.isSnapshotSettled(s1)).toBe(false);
+    await vi.advanceTimersByTimeAsync(400);
+    const s2 = statuses.at(-1)!.snapshot!;
+    expect(s2).not.toBe(s1);
+    expect(coord.isSnapshotSettled(s1)).toBe(false);
+    expect(coord.isSnapshotSettled(s2)).toBe(true);
+
+    // Normal import: unsettled while importing and until the post-import read commits
+    emitEvent({ type: 'importBegan' });
+    expect(coord.isSnapshotSettled(s2)).toBe(false);
+    gate.current = createDeferred();
+    emitEvent({ type: 'importEnded' });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(readTree).toHaveBeenCalledTimes(3);
+    expect(coord.isSnapshotSettled(s2)).toBe(false); // read in flight
+    gate.current.resolve(makeFolderTree());
+    gate.current = null;
+    await vi.advanceTimersByTimeAsync(0);
+    const s3 = statuses.at(-1)!.snapshot!;
+    expect(coord.isSnapshotSettled(s3)).toBe(true);
+
+    // importEnded without importBegan on a hidden page: no read happens, isImporting stays false,
+    // yet the snapshot is no longer authoritative
+    hidden = true;
+    emitEvent({ type: 'importEnded' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(statuses.at(-1)!.isImporting).toBe(false);
+    expect(statuses.at(-1)!.snapshot).toBe(s3);
+    expect(coord.isSnapshotSettled(s3)).toBe(false);
+
+    // A failed refresh keeps the old snapshot but never settles it
+    hidden = false;
+    fail = true;
+    coord.retry();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statuses.at(-1)!.refreshError).not.toBeNull();
+    expect(coord.isSnapshotSettled(s3)).toBe(false);
+    stop();
+  });
+
   it('ignores late in-flight read responses after coordinator disposal', async () => {
     vi.useFakeTimers();
     const lateRead = createDeferred<readonly NativeBookmarkNode[]>();

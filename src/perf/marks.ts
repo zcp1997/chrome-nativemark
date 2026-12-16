@@ -1,7 +1,7 @@
 /**
- * Minimal local performance instrumentation for `pnpm bench` (DEV_PLAN v1.3 M5.0-1).
+ * Minimal local performance instrumentation for `pnpm bench`.
  *
- * - Uses `performance.measure(name, { start, end })` only, so no marks are left behind.
+ * - Uses `performance.measure(name, { end, start })` only, so no marks are left behind.
  * - Never stores, persists, or transmits anything; entries live in the page's own timeline.
  * - Each measure name keeps at most MAX_ENTRIES_PER_NAME entries so a long-lived new tab page
  *   cannot accumulate an unbounded timeline. The benchmark only cares about startup and the
@@ -41,7 +41,10 @@ export function perfEnd(name: PerfMeasureName, start: number): void {
       perf.clearMeasures?.(name);
       entryCounts.set(name, 0);
     }
-    perf.measure(name, { start, end: perf.now() });
+    // Property order is deliberate: a `{ start, end }` literal holding these fractional timestamps would share
+    // V8's hidden class with the search index's integer GraphemeRange objects and turn their fields into boxed
+    // doubles for every range (~1 MB on mixed1k, docs/ARCHITECTURE.md). `{ end, start }` is a separate shape.
+    perf.measure(name, { end: perf.now(), start });
     entryCounts.set(name, (entryCounts.get(name) ?? 0) + 1);
   } catch {
     // Instrumentation must never affect product behavior.

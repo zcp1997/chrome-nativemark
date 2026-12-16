@@ -951,6 +951,20 @@ h1.sec-title > svg {
   color: var(--icon);
 }
 
+/* Low-contrast link counts: section header = direct links, chip = all descendant links */
+.count-badge {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--soft);
+  opacity: 0.85;
+}
+
+.sec-title .count-badge {
+  margin-left: -2px;
+}
+
 /* Bookmark Grid — 70px Relaxed Visual Recognition (720px half-screen stays >= 2 columns) */
 .grid {
   display: grid;
@@ -1047,6 +1061,28 @@ button.tile.is-internal:active {
   object-fit: contain;
   border-radius: 4px;
   display: block;
+}
+
+/* Legibility plate (src/domain/faviconContrast.ts): only icons whose ink is mostly invisible on the current
+   surface get it, e.g. dark-on-transparent logos in the dark theme. Sizes follow every .fav context. */
+:root[data-tone='dark'] .fav.plate-on-dark,
+:root:not([data-tone='dark']) .fav.plate-on-light {
+  border-radius: 6px;
+}
+
+:root[data-tone='dark'] .fav.plate-on-dark {
+  background: #e9e8e3;
+}
+
+:root:not([data-tone='dark']) .fav.plate-on-light {
+  background: #2f2f2c;
+}
+
+:root[data-tone='dark'] .fav.plate-on-dark img,
+:root:not([data-tone='dark']) .fav.plate-on-light img {
+  width: calc(100% - 6px);
+  height: calc(100% - 6px);
+  border-radius: 3px;
 }
 
 .fav.is-monogram {
@@ -1553,6 +1589,7 @@ mark {
 /* Delayed Tooltip */
 .tooltip {
   position: fixed;
+  white-space: pre-line;
   z-index: 40;
   max-width: 400px;
   padding: 7px 10px;

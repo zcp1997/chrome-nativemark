@@ -6,6 +6,8 @@ import { parse as parseHtml } from 'parse5';
 import ts from 'typescript';
 
 export const DEFAULT_FCP_GZIP_LIMIT = 120_000; // 120 KB (decimal)
+/** Internal early-warning line: printed as a warning, never fails the build. */
+export const FCP_GZIP_WARN = 115_000;
 export const DEFAULT_TOTAL_GZIP_LIMIT = 300_000; // 300 KB (decimal)
 
 const COUNTED_EXTS = new Set(['.js', '.mjs', '.css', '.json', '.wasm']);
@@ -251,6 +253,10 @@ if (isDirectCliExecution(import.meta.url, process.argv[1])) {
     console.error(`[check:bundle] FAILED (${res.errors.length} issue(s)):`);
     for (const e of res.errors) console.error(`  - ${e}`);
     process.exit(1);
+  }
+  if (res.fcpGzip > FCP_GZIP_WARN) {
+    const msg = `FCP gzip ${res.fcpGzip} B is above the ${FCP_GZIP_WARN.toLocaleString('en-US')} B early-warning line`;
+    console.log(process.env.GITHUB_ACTIONS ? `::warning::[check:bundle] ${msg}` : `[check:bundle] WARN ${msg}`);
   }
   console.log('[check:bundle] OK — within FCP and total bundle budgets.');
 }

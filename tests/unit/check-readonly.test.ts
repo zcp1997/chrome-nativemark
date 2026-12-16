@@ -52,6 +52,8 @@ describe('check-readonly convergent AST guard & real WXT prod isolation', () => 
       ['public/theme-init.js', 'window.chrome.bookmarks.create({});'],
       ['src/a.ts', 'const k = "bookmarks"; chrome[k].create({});'],
       ['src/b.ts', 'globalThis["chrome"].bookmarks.getTree();'],
+      ['src/b2.ts', 'const k = ["chr", "ome"].join(""); (globalThis as any)[k].bookmarks.getTree();'],
+      ['src/b3.ts', 'const k = "chrome"; window[k as "chrome"].bookmarks.create({});'],
       ['src/c.ts', 'const { chrome: c } = globalThis; c.bookmarks.getTree();'],
       ['src/d.ts', 'import * as wxt from "wxt/browser"; wxt.browser.bookmarks.getTree();'],
       ['src/e.ts', 'import { fakeBrowser } from "wxt/testing"; fakeBrowser.bookmarks.create({});'],
@@ -149,6 +151,11 @@ describe('check-readonly convergent AST guard & real WXT prod isolation', () => 
       fs.symlinkSync(path.resolve(process.cwd(), 'node_modules'), path.join(tmpProj, 'node_modules'));
       fs.copyFileSync(path.resolve(process.cwd(), 'package.json'), path.join(tmpProj, 'package.json'));
       fs.copyFileSync(path.resolve(process.cwd(), 'wxt.config.ts'), path.join(tmpProj, 'wxt.config.ts'));
+      fs.mkdirSync(path.join(tmpProj, 'scripts'), { recursive: true });
+      fs.copyFileSync(
+        path.resolve(process.cwd(), 'scripts/third-party-notices.mjs'),
+        path.join(tmpProj, 'scripts/third-party-notices.mjs'),
+      );
       fs.mkdirSync(path.join(tmpProj, 'public'), { recursive: true });
       fs.mkdirSync(path.join(tmpProj, 'entrypoints/newtab'), { recursive: true });
       fs.mkdirSync(path.join(tmpProj, 'src'), { recursive: true });

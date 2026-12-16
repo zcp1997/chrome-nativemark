@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { parse as parseHtml } from 'parse5';
 import { chromium } from 'playwright-core';
 
@@ -45,6 +46,38 @@ function findCachedPlaywrightChromium() {
   }
   return null;
 }
+
+/** Minimal RGBA PNG encoder for the favicon-plate fixtures (§ legibility plates). */
+function encodePng(size, paint) {
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) Buffer.from(paint(x, y)).copy(raw, y * (size * 4 + 1) + 1 + x * 4);
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(Buffer.concat([Buffer.from(type, 'ascii'), data])));
+    return Buffer.concat([len, Buffer.from(type, 'ascii'), data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const inDisc = (x, y, r) => (x - 15.5) ** 2 + (y - 15.5) ** 2 <= r * r;
+const FAV_PNGS = {
+  dark: encodePng(32, (x, y) => (inDisc(x, y, 15) && !inDisc(x, y, 6) ? [24, 23, 23, 255] : [0, 0, 0, 0])),
+  light: encodePng(32, (x, y) => (x >= 6 && x < 26 && y >= 6 && y < 26 ? [255, 255, 255, 255] : [0, 0, 0, 0])),
+  color: encodePng(32, (x, y) => (x >= 1 && x < 31 && y >= 1 && y < 31 ? [255, 36, 66, 255] : [0, 0, 0, 0])),
+};
 
 function findChromeExecutable() {
   if (process.env.CHROME_EXECUTABLE_PATH) {
@@ -143,6 +176,17 @@ async function main() {
   const localHits = [];
   const localServer = http.createServer((req, res) => {
     localHits.push({ url: req.url, referer: req.headers.referer ?? null });
+    const favMatch = /^\/fav-(dark|light|color)(\.png)?$/.exec(req.url ?? '');
+    if (favMatch) {
+      if (favMatch[2]) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(FAV_PNGS[favMatch[1]]);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><link rel="icon" type="image/png" href="/fav-${favMatch[1]}.png"><title>Fav</title>ok`);
+      }
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><title>Local Target</title><body>OK</body>');
   });
@@ -285,6 +329,19 @@ async function main() {
       return list[0]?.id ?? '';
     });
     assert(firstFocusableId === 'trigger', `Expected first focusable element to be #trigger, got ${firstFocusableId}`);
+    // ...and a real first Tab lands there too (the sidebar's active-row scroll-in must not move Chrome's
+    // sequential focus navigation starting point into the sidebar)
+    {
+      const tabPage = await context.newPage();
+      await tabPage.goto('chrome://newtab/', { waitUntil: 'domcontentloaded' });
+      await tabPage.waitForFunction(() => document.documentElement.dataset.appReady === '1', undefined, { timeout: 10000 });
+      await tabPage.waitForSelector('#sidebar .tree-row.active', { timeout: 5000 });
+      await tabPage.waitForTimeout(300);
+      await tabPage.keyboard.press('Tab');
+      const firstTabId = await tabPage.evaluate(() => document.activeElement?.id ?? '');
+      assert(firstTabId === 'trigger', `Expected the first Tab to focus #trigger, got '${firstTabId}'`);
+      await tabPage.close();
+    }
 
     // 2. Switch to dark mode via Theme Dropdown -> verify storage + cache
     await selectThemeFromDropdown(page, '深色');
@@ -527,6 +584,32 @@ async function main() {
     await page.evaluate(async (id) => {
       await chrome.bookmarks.remove(id);
     }, tempMissedId);
+
+    // First read failed (no snapshot): search must say the read failed, not "no bookmarks" / "pinyin loading"
+    const readFailPage = await context.newPage();
+    await readFailPage.addInitScript(() => {
+      if (window.chrome?.bookmarks) {
+        window.chrome.bookmarks.getTree = () => Promise.reject(new Error('Injected first-read failure'));
+      }
+    });
+    await readFailPage.goto(extNewtabUrl, { waitUntil: 'domcontentloaded' });
+    await readFailPage.waitForSelector('.retry-btn', { timeout: 10000 });
+    await readFailPage.click('#trigger');
+    await readFailPage.waitForSelector('#searchDlg[open]', { timeout: 3000 });
+    await readFailPage.fill('#q', 'abc');
+    await readFailPage.keyboard.press('Enter');
+    const readFailAudit = await readFailPage.evaluate(() => ({
+      empty: document.querySelector('.cmd-empty')?.textContent ?? '',
+      status: document.getElementById('cmdStatus')?.textContent ?? '',
+      expanded: document.getElementById('q')?.getAttribute('aria-expanded'),
+    }));
+    assert(
+      readFailAudit.empty.includes('读取书签失败') &&
+        readFailAudit.status === '读取书签失败' &&
+        readFailAudit.expanded === 'false',
+      `First-read failure inside search: ${JSON.stringify(readFailAudit)}`,
+    );
+    await readFailPage.close();
 
     // Verify native /_favicon/ image loaded locally on HTTP card, monogram on non-HTTP, target="_blank" on HTTP card
     await page.waitForFunction(
@@ -1114,6 +1197,21 @@ async function main() {
           if (i === 50) bMore50Id = item.id;
         }
 
+        // 50 enabled + 4 disabled after them: Load More reveals only unopenable items
+        const fTail = await chrome.bookmarks.create({ parentId: barId, title: 'M4 Tail Disabled' });
+        let bTail00Id = '';
+        for (let i = 0; i < 50; i++) {
+          const item = await chrome.bookmarks.create({
+            parentId: fTail.id,
+            title: `TailTest ${String(i).padStart(2, '0')}`,
+            url: `${origin}/m4-tail${i}`,
+          });
+          if (i === 0) bTail00Id = item.id;
+        }
+        for (let i = 0; i < 4; i++) {
+          await chrome.bookmarks.create({ parentId: fTail.id, title: `TailTest X${i}`, url: 'javascript:void(0)' });
+        }
+
         return {
           fCompanyId: fCompany.id,
           bCrmId: bCrm.id,
@@ -1130,6 +1228,8 @@ async function main() {
           bPag51Id: bPag51.id,
           fMoreId: fMore.id,
           bMore50Id,
+          fTailId: fTail.id,
+          bTail00Id,
         };
       },
       { barId: seeded.barId, origin: localOrigin },
@@ -1743,6 +1843,31 @@ async function main() {
     assert(Boolean(more50Page), 'R2-B2 Cmd/Ctrl+Enter after Load More did not open /m4-more50');
     await more50Page.close();
 
+    // Load More revealing only disabled items keeps the current selection and says so (focus back in #q)
+    await page.fill('#q', 'TailTest');
+    await page.waitForSelector('#loadMoreBtn', { timeout: 3000 });
+    const tailSelBefore = await page.evaluate(() =>
+      document.querySelector('#results .opt[aria-selected="true"]')?.getAttribute('data-search-id'),
+    );
+    await page.locator('#loadMoreBtn').click();
+    await page.waitForFunction(() => document.getElementById('cmdStatus')?.textContent?.includes('均不可打开'), undefined, {
+      timeout: 3000,
+    });
+    const tailAudit = await page.evaluate(() => ({
+      status: document.getElementById('cmdStatus')?.textContent ?? '',
+      selected: document.querySelector('#results .opt[aria-selected="true"]')?.getAttribute('data-search-id'),
+      activeId: document.activeElement?.id,
+      loadMore: Boolean(document.getElementById('loadMoreBtn')),
+    }));
+    assert(
+      tailSelBefore === m4Data.bTail00Id &&
+        tailAudit.selected === m4Data.bTail00Id &&
+        tailAudit.status.includes('新加载的 4 条结果均不可打开，仍保留原选中项') &&
+        tailAudit.activeId === 'q' &&
+        !tailAudit.loadMore,
+      `Load More with only disabled items: ${JSON.stringify({ tailSelBefore, ...tailAudit })}`,
+    );
+
     // B4.1: 50 disabled + #51 enabled via #loadMoreBtn Enter -> #51 selected AND focus returns to #q (NOT BODY!) -> Enter opens #51!
     await page.fill('#q', 'PagTest');
     await page.waitForSelector('#loadMoreBtn', { timeout: 3000 });
@@ -1788,6 +1913,7 @@ async function main() {
       await chrome.bookmarks.removeTree(m.fCompanyId);
       await chrome.bookmarks.removeTree(m.fPagId);
       await chrome.bookmarks.removeTree(m.fMoreId);
+      await chrome.bookmarks.removeTree(m.fTailId);
     }, m4Data);
 
     // 11b. User-reported polish verification:
@@ -2524,6 +2650,492 @@ async function main() {
     await page.evaluate(async (ids) => {
       for (const id of ids) await chrome.bookmarks.removeTree(id);
     }, [v2.fAiId, v2.fInternalId]);
+
+    // 14. v0.3.0 M1: persisted tree expansion / section collapse (explicit only, incremental, cross-tab),
+    //     safe pruning, storage fault tolerance, sidebar scroll-in, Alt+click, count badges, card-meta tooltip
+    const m1 = await page.evaluate(
+      async ({ barId, origin }) => {
+        const root = await chrome.bookmarks.create({ parentId: barId, title: 'P1 Root' });
+        await chrome.bookmarks.create({ parentId: root.id, title: 'P1 Root Link', url: `${origin}/p1-root` });
+        const x = await chrome.bookmarks.create({ parentId: root.id, title: 'P1 X' });
+        await chrome.bookmarks.create({ parentId: x.id, title: 'P1 X Link 1', url: `${origin}/p1-x1` });
+        await chrome.bookmarks.create({ parentId: x.id, title: 'P1 X Link 2', url: `${origin}/p1-x2` });
+        const xSub = await chrome.bookmarks.create({ parentId: x.id, title: 'P1 X Sub' });
+        for (let i = 0; i < 3; i++) {
+          await chrome.bookmarks.create({ parentId: xSub.id, title: `P1 X Sub Link ${i}`, url: `${origin}/p1-xs${i}` });
+        }
+        const y = await chrome.bookmarks.create({ parentId: root.id, title: 'P1 Y' });
+        const ySub = await chrome.bookmarks.create({ parentId: y.id, title: 'P1 Y Sub' });
+        const deep = await chrome.bookmarks.create({ parentId: root.id, title: 'P1 Deep' });
+        const l2 = await chrome.bookmarks.create({ parentId: deep.id, title: 'P1 L2' });
+        const l3 = await chrome.bookmarks.create({ parentId: l2.id, title: 'P1 L3' });
+        await chrome.bookmarks.create({ parentId: l3.id, title: 'P1 L3 Link', url: `${origin}/p1-l3` });
+        const meta = await chrome.bookmarks.create({
+          parentId: root.id,
+          title: 'Meta',
+          url: 'https://a-very-long-subdomain-for-tooltip-checks.another-long-label-example.example/secret?token=abc',
+        });
+        const pads = [];
+        for (let i = 0; i < 40; i++) {
+          const f = await chrome.bookmarks.create({ parentId: root.id, title: `P1 Pad ${String(i).padStart(2, '0')}` });
+          pads.push(f.id);
+        }
+        return {
+          rootId: root.id, xId: x.id, xSubId: xSub.id, yId: y.id, ySubId: ySub.id,
+          deepId: deep.id, l2Id: l2.id, l3Id: l3.id, metaId: meta.id, pads,
+        };
+      },
+      { barId: seeded.barId, origin: localOrigin },
+    );
+    const uiKeys = ['bn_expanded', 'bn_tree_collapsed', 'bn_collapsed'];
+    const readUi = (p) =>
+      p.evaluate((keys) => Object.fromEntries(keys.map((k) => [k, JSON.parse(localStorage.getItem(k) ?? '[]')])), uiKeys);
+    const discExpanded = (p, id) =>
+      p.evaluate((fid) => document.getElementById(`disc-${fid}`)?.getAttribute('aria-expanded') ?? 'missing', id);
+    const openTabAt = async (folderId) => {
+      await page.evaluate((id) => localStorage.setItem('bn_last_folder', id), folderId);
+      return openTrackedTab();
+    };
+    await page.evaluate((keys) => keys.forEach((k) => localStorage.removeItem(k)), uiKeys);
+    await page.waitForSelector(`#disc-${m1.rootId}`, { timeout: 5000 });
+
+    // 14a. Auto-expanded parent chain is runtime only: starting at L3 expands Root/Deep/L2 but writes nothing
+    const p1TabDeep = await openTabAt(m1.l3Id);
+    await assertStartFolder(p1TabDeep, 'P1 L3', 'M1 deep start');
+    for (const id of [m1.rootId, m1.deepId, m1.l2Id]) {
+      assert((await discExpanded(p1TabDeep, id)) === 'true', `M1: ancestor ${id} not auto-expanded`);
+    }
+    await p1TabDeep.waitForTimeout(300);
+    let ui = await readUi(p1TabDeep);
+    assert(
+      ui.bn_expanded.length === 0 && ui.bn_tree_collapsed.length === 0,
+      `M1: auto parent chain must not be persisted: ${JSON.stringify(ui)}`,
+    );
+    await p1TabDeep.close();
+    const p1TabBar = await openTabAt(seeded.barId);
+    assert((await discExpanded(p1TabBar, m1.rootId)) === 'false', 'M1: auto-expanded chain was restored in a new tab');
+    await p1TabBar.close();
+
+    // 14b. Cross-tab incremental saves: A and B open from the same state; A expands X, B expands Y -> C has both
+    await page.bringToFront();
+    const p1TabA = await openTabAt(seeded.barId);
+    const p1TabB = await openTabAt(seeded.barId);
+    await p1TabA.click(`#disc-${m1.rootId}`);
+    await p1TabA.click(`#disc-${m1.xId}`);
+    await p1TabB.click(`#disc-${m1.rootId}`);
+    await p1TabB.click(`#disc-${m1.yId}`);
+    ui = await readUi(p1TabB);
+    for (const id of [m1.rootId, m1.xId, m1.yId]) {
+      assert(ui.bn_expanded.includes(id), `M1 cross-tab: ${id} missing from bn_expanded ${JSON.stringify(ui)}`);
+    }
+    await p1TabA.close();
+    await p1TabB.close();
+    const p1TabC = await openTabAt(seeded.barId);
+    for (const id of [m1.rootId, m1.xId, m1.yId]) {
+      assert((await discExpanded(p1TabC, id)) === 'true', `M1 cross-tab: ${id} not restored in tab C`);
+    }
+    await p1TabC.close();
+
+    // 14c. The active folder's explicit collapse is respected on restore and on explicit re-navigation
+    const p1TabR = await openTabAt(m1.rootId);
+    assert((await discExpanded(p1TabR, m1.rootId)) === 'true', 'M1: active Root should be expanded (explicit)');
+    await p1TabR.click(`#disc-${m1.rootId}`);
+    ui = await readUi(p1TabR);
+    assert(
+      ui.bn_tree_collapsed.includes(m1.rootId) && !ui.bn_expanded.includes(m1.rootId),
+      `M1: explicit collapse not stored: ${JSON.stringify(ui)}`,
+    );
+    await p1TabR.locator(`#sidebar .folder-btn[aria-label="P1 Root"]`).click();
+    await p1TabR.waitForTimeout(150);
+    assert((await discExpanded(p1TabR, m1.rootId)) === 'false', 'M1: re-navigation re-expanded an explicitly collapsed folder');
+    await p1TabR.close();
+    const p1TabR2 = await openTabAt(m1.rootId);
+    assert((await discExpanded(p1TabR2, m1.rootId)) === 'false', 'M1: explicit collapse of the active folder not restored');
+    // ...while a descendant start still auto-expands it (ancestor rule) without un-storing the collapse
+    await p1TabR2.close();
+    const p1TabX = await openTabAt(m1.xSubId);
+    assert((await discExpanded(p1TabX, m1.rootId)) === 'true', 'M1: collapsed ancestor not auto-expanded for a deeper start');
+    ui = await readUi(p1TabX);
+    assert(ui.bn_tree_collapsed.includes(m1.rootId), 'M1: ancestor auto-expansion overwrote the explicit collapse');
+    await p1TabX.close();
+    // Same-tab round trips (r1 B1): A explicitly collapsed -> enter child B (A auto-expands) -> back to A
+    // keeps A collapsed; leaving the branch folds the old auto-expansion back; stored intent untouched
+    const p1TabRT = await openTabAt(m1.rootId);
+    const storedBeforeRT = await readUi(p1TabRT);
+    assert((await discExpanded(p1TabRT, m1.rootId)) === 'false', 'M1 RT: Root should start collapsed (explicit)');
+    await p1TabRT.locator('.sec-link', { hasText: 'P1 X' }).first().click();
+    await p1TabRT.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 X', undefined, { timeout: 5000 });
+    assert((await discExpanded(p1TabRT, m1.rootId)) === 'true', 'M1 RT: Root not auto-expanded as an ancestor of X');
+    await p1TabRT.locator('.breadcrumb button', { hasText: 'P1 Root' }).click();
+    await p1TabRT.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 Root', undefined, { timeout: 5000 });
+    assert((await discExpanded(p1TabRT, m1.rootId)) === 'false', 'M1 RT: A -> B -> A re-expanded the explicitly collapsed A');
+    await p1TabRT.locator('.sec-link', { hasText: 'P1 X' }).first().click();
+    await p1TabRT.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 X', undefined, { timeout: 5000 });
+    await p1TabRT.locator('#sidebar .folder-btn').first().click();
+    await p1TabRT.waitForFunction((l) => document.querySelector('h1.sec-title')?.textContent === l, barLabel, { timeout: 5000 });
+    assert((await discExpanded(p1TabRT, m1.rootId)) === 'false', 'M1 RT: leaving the branch left the old auto-expansion behind');
+    // S1: the active folder moved under a collapsed folder -> its new ancestors expand so the row stays visible
+    await p1TabRT.locator('#sidebar .folder-btn[aria-label="P1 Root"]').click();
+    await p1TabRT.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 Root', undefined, { timeout: 5000 });
+    await p1TabRT.locator('.sec-link', { hasText: 'P1 X' }).first().click();
+    await p1TabRT.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 X', undefined, { timeout: 5000 });
+    assert((await discExpanded(p1TabRT, m1.deepId)) === 'false', 'M1 S1: Deep should be collapsed before the move');
+    await p1TabRT.evaluate(async ({ xId, deepId }) => chrome.bookmarks.move(xId, { parentId: deepId }), m1);
+    await p1TabRT.waitForFunction((id) => document.getElementById(`disc-${id}`)?.getAttribute('aria-expanded') === 'true', m1.deepId, { timeout: 5000 });
+    assert(
+      (await p1TabRT.evaluate(() => document.querySelector('#sidebar .tree-row.active .folder-btn')?.getAttribute('aria-label'))) === 'P1 X',
+      'M1 S1: active row not visible after its folder moved',
+    );
+    await p1TabRT.evaluate(async ({ xId, rootId }) => chrome.bookmarks.move(xId, { parentId: rootId, index: 1 }), m1);
+    await p1TabRT.waitForTimeout(300);
+    const storedAfterRT = await readUi(p1TabRT);
+    assert(
+      JSON.stringify(storedAfterRT.bn_expanded) === JSON.stringify(storedBeforeRT.bn_expanded) &&
+        JSON.stringify(storedAfterRT.bn_tree_collapsed) === JSON.stringify(storedBeforeRT.bn_tree_collapsed),
+      `M1 RT: navigation changed stored intent: ${JSON.stringify({ storedBeforeRT, storedAfterRT })}`,
+    );
+    await p1TabRT.close();
+    await page.bringToFront();
+
+    // 14d. Section collapse persists; Alt+click sets every section of the current folder in one go
+    const p1TabS = await openTabAt(m1.rootId);
+    const toggles = p1TabS.locator('main .sec-toggle');
+    const toggleCount = await toggles.count();
+    assert(toggleCount === 1 + 3 + 40, `M1: unexpected Root section count ${toggleCount}`);
+    await p1TabS.click(`main .sec-toggle[aria-label="折叠 P1 X"]`);
+    ui = await readUi(p1TabS);
+    assert(
+      JSON.stringify(ui.bn_collapsed) === JSON.stringify([`folder:${m1.rootId}:${m1.xId}`]),
+      `M1: section collapse not stored: ${JSON.stringify(ui.bn_collapsed)}`,
+    );
+    // Alt+click an expanded toggle -> everything collapses (including the already-collapsed X, idempotent)
+    await p1TabS.click(`main .sec-toggle[aria-label="折叠 P1 Root"]`, { modifiers: ['Alt'] });
+    const expandedAfterAlt = await p1TabS.locator('main .sec-toggle[aria-expanded="true"]').count();
+    assert(expandedAfterAlt === 0, `M1 Alt+click collapse: ${expandedAfterAlt} sections still expanded`);
+    ui = await readUi(p1TabS);
+    assert(ui.bn_collapsed.length === toggleCount, `M1 Alt+click: stored ${ui.bn_collapsed.length}/${toggleCount} keys`);
+    await p1TabS.close();
+    // All sections collapsed: a new tab must still become usable (no visible card to wait for)
+    const p1TabAll = await openTabAt(m1.rootId);
+    assert(
+      (await p1TabAll.locator('main .sec-toggle[aria-expanded="true"]').count()) === 0 &&
+        (await p1TabAll.locator('main .tile').count()) === 0,
+      'M1: all-collapsed state not restored',
+    );
+    await p1TabAll.click(`main .sec-toggle[aria-label="展开 P1 Y"]`, { modifiers: ['Alt'] });
+    assert(
+      (await p1TabAll.locator('main .sec-toggle[aria-expanded="false"]').count()) === 0,
+      'M1 Alt+click expand: some sections remained collapsed',
+    );
+    ui = await readUi(p1TabAll);
+    assert(ui.bn_collapsed.length === 0, `M1 Alt+click expand: stale keys ${JSON.stringify(ui.bn_collapsed)}`);
+
+    // 14e. Count badges: section header = direct links, chip = all descendant links
+    const xBadge = await p1TabAll.locator(`main section:has(.sec-link[aria-label="进入目录 P1 X"]) h2 .count-badge`);
+    assert((await xBadge.textContent()) === '2' && (await xBadge.getAttribute('title')) === '直属书签 2 个', 'M1: X direct badge');
+    const chip = p1TabAll.locator(`.sub-chip[data-folder-id="${m1.xSubId}"]`);
+    assert(
+      (await chip.locator('.count-badge').textContent()) === '3' &&
+        (await chip.getAttribute('aria-label')) === 'P1 X Sub，共含书签 3 个',
+      'M1: X Sub descendant badge',
+    );
+    const deepChip = p1TabAll.locator(`.sub-chip[data-folder-id="${m1.l2Id}"] .count-badge`);
+    assert((await deepChip.textContent()) === '1', 'M1: L2 chip should count the nested L3 link');
+
+    // 14f. card-meta truncation tooltip shows the displayed host only (never rawUrl / query)
+    await p1TabAll.hover(`[data-bookmark-id="${m1.metaId}"]`);
+    await p1TabAll.waitForSelector('#tip', { timeout: 2000 });
+    const tip = await p1TabAll.locator('#tip').textContent();
+    assert(
+      tip?.startsWith('Meta') && tip.includes('a-very-long-subdomain-for-tooltip-checks') && !tip.includes('token') && !tip.includes('secret'),
+      `M1: card-meta tooltip wrong: ${tip}`,
+    );
+
+    // 14g. Sidebar scroll-in on active-folder change and on re-expanding the sidebar, not on plain refreshes
+    if ((await discExpanded(p1TabAll, m1.rootId)) !== 'true') await p1TabAll.click(`#disc-${m1.rootId}`);
+    const rowInView = (p, label) =>
+      p.evaluate((l) => {
+        const row = document.querySelector('#sidebar .tree-row.active');
+        if (row?.querySelector('.folder-btn')?.getAttribute('aria-label') !== l) return false;
+        const nav = document.querySelector('#sidebar .nav-scroll');
+        if (!row || !nav) return false;
+        const r = row.getBoundingClientRect();
+        const n = nav.getBoundingClientRect();
+        return r.top >= n.top - 1 && r.bottom <= n.bottom + 1;
+      }, label);
+    await p1TabAll.evaluate(() => { document.querySelector('#sidebar .nav-scroll').scrollTop = 0; });
+    await p1TabAll.locator('.sec-link', { hasText: 'P1 Pad 39' }).click();
+    await p1TabAll.waitForFunction(() => document.querySelector('h1.sec-title')?.textContent === 'P1 Pad 39', undefined, { timeout: 5000 });
+    await p1TabAll.waitForTimeout(100);
+    const navOverflow = await p1TabAll.evaluate(() => {
+      const nav = document.querySelector('#sidebar .nav-scroll');
+      return nav.scrollHeight > nav.clientHeight;
+    });
+    assert(navOverflow, 'M1 scroll-in: sidebar does not overflow; test data too small');
+    assert(await rowInView(p1TabAll, 'P1 Pad 39'), 'M1 scroll-in: active row not scrolled into view after navigation');
+    await p1TabAll.evaluate(() => { document.querySelector('#sidebar .nav-scroll').scrollTop = 0; });
+    await p1TabAll.locator('main').focus();
+    await p1TabAll.keyboard.press('[');
+    await p1TabAll.waitForFunction(() => document.getElementById('sidebar')?.inert === true, undefined, { timeout: 3000 });
+    await p1TabAll.keyboard.press('[');
+    await p1TabAll.waitForFunction(() => document.getElementById('sidebar')?.inert === false, undefined, { timeout: 3000 });
+    await p1TabAll.waitForTimeout(100);
+    assert(await rowInView(p1TabAll, 'P1 Pad 39'), 'M1 scroll-in: active row not scrolled into view after re-expanding sidebar');
+    await p1TabAll.evaluate(() => { document.querySelector('#sidebar .nav-scroll').scrollTop = 0; });
+    await p1TabAll.evaluate(async (id) => {
+      await chrome.bookmarks.create({ parentId: id, title: 'P1 refresh poke', url: 'https://poke.example/' });
+    }, m1.ySubId);
+    await p1TabAll.waitForTimeout(600);
+    assert(
+      (await p1TabAll.evaluate(() => document.querySelector('#sidebar .nav-scroll').scrollTop)) === 0,
+      'M1 scroll-in: a plain snapshot refresh scrolled the sidebar',
+    );
+    await p1TabAll.close();
+    await page.bringToFront();
+
+    // 14h. Pruning: moved section key retired, deleted subtree pruned; nothing pruned during a refresh outage
+    const PRUNE_WAIT = 2600;
+    await page.evaluate(
+      ({ rootId, xId, yId, deepId }) => {
+        localStorage.setItem('bn_expanded', JSON.stringify([rootId, xId, yId, deepId]));
+        localStorage.setItem('bn_collapsed', JSON.stringify([`folder:${rootId}:${xId}`, `direct:${deepId}`]));
+      },
+      m1,
+    );
+    await page.evaluate(async ({ xId, yId }) => chrome.bookmarks.move(xId, { parentId: yId }), m1);
+    await page.waitForTimeout(PRUNE_WAIT);
+    ui = await readUi(page);
+    assert(
+      !ui.bn_collapsed.includes(`folder:${m1.rootId}:${m1.xId}`) && ui.bn_collapsed.includes(`direct:${m1.deepId}`),
+      `M1 prune: moved section key not retired / valid key lost: ${JSON.stringify(ui.bn_collapsed)}`,
+    );
+    assert(ui.bn_expanded.includes(m1.xId), 'M1 prune: a moved (still existing) folder was pruned from bn_expanded');
+    // Outage: removing Deep while reads fail must not prune its entries (user-visible property; the failed read
+    // commits no snapshot and Deep is invalidated. The refreshError / import gates themselves are unit-tested.)
+    await page.evaluate(async (deepId) => {
+      window.__origGetTree3 = chrome.bookmarks.getTree.bind(chrome.bookmarks);
+      chrome.bookmarks.getTree = () => Promise.reject(new Error('Injected getTree outage (M1 prune)'));
+      await chrome.bookmarks.removeTree(deepId);
+    }, m1.deepId);
+    await page.waitForSelector('.banner.is-warn .banner-btn', { timeout: 5000 });
+    await page.waitForTimeout(PRUNE_WAIT);
+    ui = await readUi(page);
+    assert(
+      ui.bn_expanded.includes(m1.deepId) && ui.bn_collapsed.includes(`direct:${m1.deepId}`),
+      `M1 prune: entries pruned during a refresh outage: ${JSON.stringify(ui)}`,
+    );
+    await page.evaluate(() => {
+      chrome.bookmarks.getTree = window.__origGetTree3;
+    });
+    await page.locator('.banner.is-warn .banner-btn').click();
+    await page.waitForSelector('.banner.is-warn', { state: 'detached', timeout: 5000 });
+    // Deleting Y's subtree (which now contains X) after recovery prunes Deep, Y and X
+    await page.evaluate(async (yId) => chrome.bookmarks.removeTree(yId), m1.yId);
+    await page.waitForTimeout(PRUNE_WAIT);
+    ui = await readUi(page);
+    assert(
+      JSON.stringify(ui.bn_expanded) === JSON.stringify([m1.rootId]) && ui.bn_collapsed.length === 0,
+      `M1 prune: deleted subtree entries not pruned: ${JSON.stringify(ui)}`,
+    );
+
+    // 14i. Storage fault tolerance: malformed / over-cap data and an unavailable store never break startup
+    await page.evaluate((rootId) => {
+      localStorage.setItem('bn_expanded', '{not json');
+      const many = Array.from({ length: 620 }, (_, i) => `direct:junk${i}`);
+      many.push(`direct:${rootId}`);
+      localStorage.setItem('bn_collapsed', JSON.stringify(many));
+    }, m1.rootId);
+    const p1TabBad = await openTabAt(m1.rootId);
+    assert(
+      (await p1TabBad.locator('main .sec-toggle[aria-label="展开 P1 Root"]').count()) === 1,
+      'M1 storage: most recent valid entry of an over-cap list not restored',
+    );
+    await p1TabBad.close();
+    const p1TabNoStore = await context.newPage();
+    await p1TabNoStore.addInitScript(() => {
+      const blocked = new Set(['bn_expanded', 'bn_tree_collapsed', 'bn_collapsed']);
+      const proto = window.Storage.prototype;
+      const origGet = proto.getItem;
+      const origSet = proto.setItem;
+      proto.getItem = function (k) {
+        if (blocked.has(k)) throw new Error('storage unavailable');
+        return origGet.call(this, k);
+      };
+      proto.setItem = function (k, v) {
+        if (blocked.has(k)) throw new Error('storage unavailable');
+        return origSet.call(this, k, v);
+      };
+    });
+    await p1TabNoStore.goto(extNewtabUrl, { waitUntil: 'domcontentloaded' });
+    await p1TabNoStore.waitForFunction(() => document.documentElement.dataset.appReady === '1', undefined, { timeout: 10000 });
+    await p1TabNoStore.locator('main .sec-toggle').first().click();
+    await p1TabNoStore.locator('#sidebar .disclose-btn').first().click();
+    await p1TabNoStore.waitForTimeout(PRUNE_WAIT);
+    await p1TabNoStore.close();
+    await page.bringToFront();
+    await page.evaluate(async (rootId) => {
+      await chrome.bookmarks.removeTree(rootId);
+      for (const k of ['bn_expanded', 'bn_tree_collapsed', 'bn_collapsed']) localStorage.removeItem(k);
+    }, m1.rootId);
+    console.log('[test:e2e] M1 persistence / prune / Alt+click / badges / meta tooltip / sidebar scroll-in OK');
+
+    // 15. v0.3.0 M3: host-word fuzzy (host highlight; IP / port / internal pages never enter) and mixed
+    //     full-pinyin + initials (75, title highlight; folders unsupported)
+    const m3 = await page.evaluate(
+      async ({ barId, origin }) => {
+        const f = await chrome.bookmarks.create({ parentId: barId, title: 'M3 Search' });
+        const mk = async (title, url) => (await chrome.bookmarks.create({ parentId: f.id, title, url })).id;
+        const duo = await mk('语言学习', 'https://www.duolingo.com/');
+        const monHost = await mk('监控大屏', 'https://monitor.example/');
+        const grafana = await mk('Grafana Monitor', `${origin}/grafana`);
+        const ipPanel = await mk('面板', 'http://203.0.113.9:8080/');
+        const settings = await mk('设置页', 'chrome://settings/');
+        const xhs = await mk('小红书创作服务平台', `${origin}/xhs`);
+        const folderTx = await chrome.bookmarks.create({ parentId: f.id, title: '腾讯云盘' });
+        await chrome.bookmarks.create({ parentId: folderTx.id, title: 'Disk', url: `${origin}/disk` });
+        return { folderId: f.id, duo, monHost, grafana, ipPanel, settings, xhs, folderTxId: folderTx.id };
+      },
+      { barId: seeded.barId, origin: localOrigin },
+    );
+    await page.locator('#toggleSide').focus();
+    await page.keyboard.press('/');
+    await page.waitForFunction(() => document.getElementById('searchDlg')?.open === true, undefined, { timeout: 3000 });
+    const topOption = async (query) => {
+      await page.fill('#q', query);
+      await page.waitForTimeout(250);
+      return page.evaluate(() => {
+        const opt = document.querySelector('#results .opt[data-search-id]');
+        if (!opt) return null;
+        return {
+          id: opt.getAttribute('data-search-id'),
+          titleMarks: [...opt.querySelectorAll('.opt-title mark')].map((m) => m.textContent).join(''),
+          subMarks: [...opt.querySelectorAll('.opt-sub mark')].map((m) => m.textContent).join(''),
+          reason: [...opt.querySelectorAll('.opt-reason')].map((m) => m.textContent).join(','),
+        };
+      });
+    };
+    let top = await topOption('duoligno');
+    assert(
+      top?.id === m3.duo && top.subMarks === 'duolingo' && top.titleMarks === '' && top.reason.includes('近似'),
+      `M3 host fuzzy: expected host-highlighted 语言学习, got ${JSON.stringify(top)}`,
+    );
+    top = await topOption('mointor');
+    assert(
+      top?.id === m3.grafana && top.titleMarks === 'Monitor',
+      `M3 host fuzzy: equal distance must prefer the title word, got ${JSON.stringify(top)}`,
+    );
+    for (const q of ['settigns', '80800']) {
+      const ids = await (async () => {
+        await page.fill('#q', q);
+        await page.waitForTimeout(250);
+        return page.evaluate(() => [...document.querySelectorAll('#results .opt[data-search-id]')].map((o) => o.getAttribute('data-search-id')));
+      })();
+      assert(
+        !ids.includes(m3.settings) && !ids.includes(m3.ipPanel),
+        `M3 host fuzzy: internal page / IP host entered fuzzy results for ${q}: ${JSON.stringify(ids)}`,
+      );
+    }
+    top = await topOption('xiaohs');
+    assert(top?.id === m3.xhs && top.titleMarks === '小红书', `M3 mixed pinyin: ${JSON.stringify(top)}`);
+    await page.fill('#q', 'txyun');
+    await page.waitForTimeout(250);
+    assert(
+      (await page.locator(`[data-search-folder-id="${m3.folderTxId}"]`).count()) === 0,
+      'M3 mixed pinyin: folder names must not support mixed input',
+    );
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.getElementById('searchDlg')?.open === false, undefined, { timeout: 3000 });
+    await page.evaluate(async (id) => chrome.bookmarks.removeTree(id), m3.folderId);
+    console.log('[test:e2e] M3 host-word fuzzy / mixed pinyin OK');
+
+    // 16. v0.3.0 favicon legibility plates: dark-on-transparent icons get a light plate in the dark theme only,
+    //     white-on-transparent ones a dark plate in the light theme only, colorful tiles never. Proves the
+    //     same-origin /_favicon/ pixels are readable (no taint) and that theme switches are pure CSS.
+    allowUserClickedLocalNav = true;
+    const favWarm = await context.newPage();
+    for (const kind of ['dark', 'light', 'color']) {
+      await favWarm.goto(`${localOrigin}/fav-${kind}`);
+      await favWarm.waitForTimeout(150);
+    }
+    await favWarm.waitForTimeout(800);
+    await favWarm.close();
+    allowUserClickedLocalNav = false;
+    const favIds = await page.evaluate(
+      async ({ barId, origin }) => {
+        const f = await chrome.bookmarks.create({ parentId: barId, title: 'Fav Plates' });
+        const mk = async (title, url) => (await chrome.bookmarks.create({ parentId: f.id, title, url })).id;
+        return {
+          folderId: f.id,
+          dark: await mk('Dark Glyph', `${origin}/fav-dark`),
+          light: await mk('Light Glyph', `${origin}/fav-light`),
+          color: await mk('Color Tile', `${origin}/fav-color`),
+        };
+      },
+      { barId: seeded.barId, origin: localOrigin },
+    );
+    await page.locator('#sidebar .folder-btn[aria-label="Fav Plates"]').click();
+    await page.waitForFunction(
+      (ids) => {
+        const fav = (id) => document.querySelector(`[data-bookmark-id="${id}"] .fav`);
+        return fav(ids.dark)?.classList.contains('plate-on-dark') && fav(ids.light)?.classList.contains('plate-on-light');
+      },
+      favIds,
+      { timeout: 5000 },
+    );
+    const favState = () =>
+      page.evaluate((ids) => {
+        const out = {};
+        for (const [k, id] of Object.entries(ids)) {
+          if (k === 'folderId') continue;
+          const fav = document.querySelector(`[data-bookmark-id="${id}"] .fav`);
+          out[k] = { cls: fav.className, bg: window.getComputedStyle(fav).backgroundColor, img: fav.querySelector('img')?.getBoundingClientRect().width };
+        }
+        return out;
+      }, favIds);
+    // The colorful tile's own analysis must have run before its negative assertion means anything: wait for
+    // its image, then past the idle-callback timeout (800ms) so its measurement has landed.
+    await page.waitForFunction(
+      (id) => {
+        const img = document.querySelector(`[data-bookmark-id="${id}"] .fav img`);
+        return Boolean(img?.complete && img.naturalWidth > 0);
+      },
+      favIds.color,
+      { timeout: 5000 },
+    );
+    await page.waitForTimeout(1000);
+    const themeBefore = await page.evaluate(async () => (await chrome.storage.local.get('theme')).theme ?? null);
+    const setTone = async (tone) => {
+      await page.evaluate(async (t) => chrome.storage.local.set({ theme: t }), tone);
+      await page.waitForFunction((t) => document.documentElement.dataset.tone === t, tone, { timeout: 5000 });
+    };
+    await setTone('dark');
+    let fs16 = await favState();
+    assert(
+      fs16.dark.bg === 'rgb(233, 232, 227)' && fs16.dark.img < 24 &&
+        fs16.light.bg === 'rgba(0, 0, 0, 0)' && fs16.color.bg === 'rgba(0, 0, 0, 0)' &&
+        !fs16.color.cls.includes('plate-') && !fs16.dark.cls.includes('plate-on-light'),
+      `Favicon plates (dark theme): ${JSON.stringify(fs16)}`,
+    );
+    // List mode: the plate keeps its 3px inset at the smaller 20px box (icon 14px)
+    await page.locator('button[aria-label="紧凑列表视图"]').click();
+    await page.waitForFunction(() => document.querySelector('main')?.classList.contains('list-mode'));
+    const listImg = await page.evaluate(
+      (id) => document.querySelector(`[data-bookmark-id="${id}"] .fav img`)?.getBoundingClientRect().width,
+      favIds.dark,
+    );
+    assert(listImg === 14, `Favicon plates (list mode): expected a 14px icon inside the plate, got ${listImg}`);
+    await page.locator('button[aria-label="宽松网格视图"]').click();
+    await page.waitForFunction(() => !document.querySelector('main')?.classList.contains('list-mode'));
+    await setTone('light');
+    fs16 = await favState();
+    assert(
+      fs16.light.bg === 'rgb(47, 47, 44)' && fs16.dark.bg === 'rgba(0, 0, 0, 0)' && fs16.dark.img === 24 &&
+        fs16.color.bg === 'rgba(0, 0, 0, 0)',
+      `Favicon plates (light theme): ${JSON.stringify(fs16)}`,
+    );
+    await page.evaluate(async (t) => (t === null ? chrome.storage.local.remove('theme') : chrome.storage.local.set({ theme: t })), themeBefore);
+    await page.evaluate(async (id) => chrome.bookmarks.removeTree(id), favIds.folderId);
+    console.log('[test:e2e] favicon legibility plates OK');
 
     // 12. Return to bookmarks bar, prove remaining cards are visible, then delete and verify live disappearance!
     await page.locator('#sidebar .folder-btn').first().click();

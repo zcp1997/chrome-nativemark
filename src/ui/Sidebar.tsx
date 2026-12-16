@@ -1,4 +1,4 @@
-import { Fragment, memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import type { BookmarkSnapshot, FolderEntry } from '../domain/types';
 import {
   BrandBookmarkIcon,
@@ -162,6 +162,21 @@ export const Sidebar = memo(function Sidebar({
     }
     el.inert = collapsed;
   }, [collapsed, onRecoverFocusBeforeInert]);
+
+  // Bring the active row into view when the active folder changes or the sidebar is re-expanded
+  // (plain snapshot refreshes keep the user's scroll position)
+  useEffect(() => {
+    if (collapsed || !activeFolderId) return;
+    const row = asideRef.current?.querySelector<HTMLElement>('.tree-row.active');
+    const box = row?.closest<HTMLElement>('.nav-scroll');
+    if (!row || !box) return;
+    // Scroll the tree container by hand ("nearest"): Element.scrollIntoView also moves Chrome's sequential
+    // focus navigation starting point into the sidebar, so the first Tab into the page would skip #trigger.
+    const r = row.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    if (r.top < b.top) box.scrollTop -= b.top - r.top;
+    else if (r.bottom > b.bottom) box.scrollTop += Math.min(r.bottom - b.bottom, r.top - b.top);
+  }, [activeFolderId, collapsed]);
 
   return (
     <aside ref={asideRef} id="sidebar" className="sidebar" aria-label="书签目录侧栏">

@@ -1,4 +1,5 @@
 export declare const DEFAULT_FCP_GZIP_LIMIT: number;
+export declare const FCP_GZIP_WARN: number;
 export declare const DEFAULT_TOTAL_GZIP_LIMIT: number;
 
 export declare function verifyBundleOutput(

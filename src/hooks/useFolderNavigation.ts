@@ -8,6 +8,19 @@ import {
 } from '../domain/homeFolder';
 import { getFolderChain, resolveActiveFolderId } from '../domain/snapshot';
 import type { BookmarkSnapshot, FolderEntry, UserSettings } from '../domain/types';
+import {
+  decidePrune,
+  initialTreeExpansion,
+  persistSectionIntent,
+  persistTreeIntent,
+  pruneUiState,
+  readInitialUiState,
+  treeExpansionOnActive,
+  treeExpansionOnToggle,
+  visibleTreeExpansion,
+  type InitialUiState,
+  type TreeExpansionState,
+} from '../domain/uiState';
 import type { ThemeHydrationStatus } from '../platform/chrome/settings';
 import type { SyncStatus } from '../sync/coordinator';
 import { showToast } from '../ui/Toast';
@@ -16,6 +29,8 @@ import { hideTooltip } from '../ui/TooltipLayer';
 /** Max extra wait for preferences after the first snapshot before resolving the start folder provisionally. */
 export const PREFS_STARTUP_WAIT_MS = 150;
 export const FOLDER_GONE_MESSAGE = '该目录已被删除或移动，正在刷新';
+/** Persisted-state pruning waits this long on a settled snapshot, off the startup path and after sibling-tab bursts. */
+export const UI_STATE_PRUNE_DELAY_MS = 1500;
 
 export interface FolderNavigationController {
   readonly activeFolderId: string | null;
@@ -31,6 +46,15 @@ export interface FolderNavigationController {
   readonly navigateFolder: (folderId: string) => boolean;
   readonly toggleExpand: (folderId: string) => void;
   readonly toggleSection: (sectionKey: string) => void;
+  /** Alt+click: sets every given section of the current folder to one state, saved in one write. */
+  readonly setSectionsCollapsed: (sectionKeys: readonly string[], collapsed: boolean) => void;
+}
+
+/** Sync fields that decide whether a snapshot is authoritative enough to prune persisted state against. */
+export interface PruneGate {
+  readonly refreshError: string | null;
+  readonly isImporting: boolean;
+  readonly isRefreshing: boolean;
 }
 
 interface Options {
@@ -40,18 +64,13 @@ interface Options {
   readonly prefsHydration: ThemeHydrationStatus;
   readonly liveSyncRef: MutableRefObject<SyncStatus>;
   readonly isFolderLive: (folderId: string) => boolean;
+  readonly pruneGate: PruneGate;
+  /** Live coordinator check re-run right before a deferred prune executes. */
+  readonly isSnapshotSettled: (snap: BookmarkSnapshot) => boolean;
 }
 
-function addChain(prevSet: ReadonlySet<string>, chain: readonly FolderEntry[]): ReadonlySet<string> {
-  let next: Set<string> | null = null;
-  for (const anc of chain) {
-    if (!prevSet.has(anc.id)) {
-      next ??= new Set(prevSet);
-      next.add(anc.id);
-    }
-  }
-  return next ?? prevSet;
-}
+const chainIdsOf = (snap: BookmarkSnapshot, folderId: string): string[] =>
+  getFolderChain(snap, folderId).map((f) => f.id);
 
 export function useFolderNavigation({
   snapshot,
@@ -60,11 +79,20 @@ export function useFolderNavigation({
   prefsHydration,
   liveSyncRef,
   isFolderLive,
+  pruneGate,
+  isSnapshotSettled,
 }: Options): FolderNavigationController {
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const activeFolderIdRef = useRef<string | null>(null);
-  const [expandedTreeIds, setExpandedTreeIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [collapsedSections, setCollapsedSections] = useState<ReadonlySet<string>>(() => new Set());
+  // Persisted UI state is read synchronously before the first render (no default-then-restore flash).
+  // The tree state holds this tab's view of explicit intent (other tabs' later changes are not followed).
+  const initialUiRef = useRef<InitialUiState | null>(null);
+  initialUiRef.current ??= readInitialUiState();
+  const [treeState, setTreeState] = useState<TreeExpansionState>(() => initialTreeExpansion(initialUiRef.current!));
+  const expandedTreeIds = useMemo(() => visibleTreeExpansion(treeState), [treeState]);
+  const [collapsedSections, setCollapsedSections] = useState<ReadonlySet<string>>(
+    () => initialUiRef.current!.sectionsCollapsed,
+  );
   const [prefsWaitExpired, setPrefsWaitExpired] = useState(false);
 
   const prevSnapshotRef = useRef<BookmarkSnapshot | null>(null);
@@ -79,12 +107,14 @@ export function useFolderNavigation({
     startupRef.current = { phase: 'waiting', userNavigated: false, lastFolderId: readLastFolderId() };
   }
 
+  // `expand` = the active folder changed (startup / fallback): recompute auto-expansion for its chain.
+  // Otherwise recompute only if its ancestor path changed (moved), keeping manual collapses of this session.
   const commitActive = useCallback((nextActive: string | null, snap: BookmarkSnapshot, expand: boolean) => {
     activeFolderIdRef.current = nextActive;
     setActiveFolderId(nextActive);
-    if (expand && nextActive) {
-      const chain = getFolderChain(snap, nextActive);
-      setExpandedTreeIds((prev) => addChain(prev, chain));
+    if (nextActive) {
+      const chainIds = chainIdsOf(snap, nextActive);
+      setTreeState((prev) => treeExpansionOnActive(prev, chainIds, expand));
     }
   }, []);
 
@@ -190,31 +220,72 @@ export function useFolderNavigation({
         activeFolderIdRef.current = folderId;
         setActiveFolderId(folderId);
       }
-      const chain = getFolderChain(snap, folderId);
-      setExpandedTreeIds((prev) => addChain(prev, chain));
+      const chainIds = chainIdsOf(snap, folderId);
+      setTreeState((prev) => treeExpansionOnActive(prev, chainIds, true));
       if (scrollAreaRef.current) scrollAreaRef.current.scrollTop = 0;
       return true;
     },
     [isFolderLive, liveSyncRef],
   );
 
+  // Explicit toggles decide the result from the rendered state (via a ref, so the persisted write happens
+  // once per click, outside the state updater) and save only that result.
+  const expandedTreeIdsRef = useRef(expandedTreeIds);
+  expandedTreeIdsRef.current = expandedTreeIds;
+  const collapsedSectionsRef = useRef(collapsedSections);
+  collapsedSectionsRef.current = collapsedSections;
+
   const toggleExpand = useCallback((folderId: string) => {
-    setExpandedTreeIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderId)) next.delete(folderId);
-      else next.add(folderId);
-      return next;
-    });
+    const expand = !expandedTreeIdsRef.current.has(folderId);
+    setTreeState((prev) => treeExpansionOnToggle(prev, folderId, expand));
+    persistTreeIntent(folderId, expand);
   }, []);
 
-  const toggleSection = useCallback((sectionKey: string) => {
+  const setSectionsCollapsed = useCallback((sectionKeys: readonly string[], collapsed: boolean) => {
     setCollapsedSections((prev) => {
       const next = new Set(prev);
-      if (next.has(sectionKey)) next.delete(sectionKey);
-      else next.add(sectionKey);
+      for (const key of sectionKeys) {
+        if (collapsed) next.add(key);
+        else next.delete(key);
+      }
       return next;
     });
+    persistSectionIntent(sectionKeys, collapsed);
   }, []);
+
+  const toggleSection = useCallback(
+    (sectionKey: string) => setSectionsCollapsed([sectionKey], !collapsedSectionsRef.current.has(sectionKey)),
+    [setSectionsCollapsed],
+  );
+
+  // Prune persisted entries only against a committed snapshot that is authoritative: no refresh error, no
+  // read in flight, not importing, and not the snapshot that was current during an import (the post-import
+  // re-read must land first). Deferred so it stays off the startup path and lets sibling-tab bursts settle.
+  const { refreshError, isImporting, isRefreshing } = pruneGate;
+  const importBlockedSnapRef = useRef<BookmarkSnapshot | null>(null);
+  const prunedSnapRef = useRef<BookmarkSnapshot | null>(null);
+  useEffect(() => {
+    if (!snapshot) return;
+    // A committed snapshot never comes back once replaced: drop the import-era one instead of retaining it.
+    if (importBlockedSnapRef.current !== null && importBlockedSnapRef.current !== snapshot) importBlockedSnapRef.current = null;
+    const decision = decidePrune({
+      isImporting,
+      refreshError,
+      isRefreshing,
+      isImportBlockedSnapshot: snapshot === importBlockedSnapRef.current,
+      alreadyPruned: snapshot === prunedSnapRef.current,
+    });
+    if (decision === 'block-import') importBlockedSnapRef.current = snapshot;
+    if (decision !== 'schedule') return;
+    const timer = setTimeout(() => {
+      // Re-check live: the coordinator may already know this snapshot is stale (a move, or an importEnded
+      // without importBegan, does not always emit). A later committed snapshot re-schedules.
+      if (!isSnapshotSettled(snapshot)) return;
+      prunedSnapRef.current = snapshot;
+      pruneUiState(snapshot, invalidatedIds);
+    }, UI_STATE_PRUNE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [snapshot, invalidatedIds, refreshError, isImporting, isRefreshing, isSnapshotSettled]);
 
   return {
     activeFolderId,
@@ -226,5 +297,6 @@ export function useFolderNavigation({
     navigateFolder,
     toggleExpand,
     toggleSection,
+    setSectionsCollapsed,
   };
 }
