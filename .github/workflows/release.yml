@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Tag must match package.json version
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${GITHUB_REF_NAME}" != "v${PKG_VERSION}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} != v${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Read-only AST guard
+        run: pnpm check:readonly
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+      # Built exactly once; every later step verifies and ships this same directory
+      - name: Production build
+        run: pnpm build
+
+      - name: Built manifest version must match tag
+        run: |
+          MANIFEST_VERSION=$(node -p "require('./.output/chrome-mv3/manifest.json').version")
+          if [ "${GITHUB_REF_NAME}" != "v${MANIFEST_VERSION}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} != built manifest v${MANIFEST_VERSION}"
+            exit 1
+          fi
+
+      - name: Verify manifest, CSP, theme-init.js, and built AST
+        run: node scripts/assert-manifest.mjs --dir .output/chrome-mv3
+
+      - name: Verify bundle budget
+        run: node scripts/check-bundle.mjs --dir .output/chrome-mv3
+
+      - name: Install Chromium for extension E2E
+        run: pnpm exec playwright-core install chromium --with-deps
+
+      - name: Production extension E2E (opens search and loads the pinyin chunk)
+        run: node tests/e2e/m1-extension.mjs --dir .output/chrome-mv3
+
+      # Staged outside .output: upload-artifact skips hidden paths by default
+      - name: Package verified build (ZIP + SHA256 + release notes)
+        run: node scripts/package-release.mjs --dir .output/chrome-mv3 --out release-staging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            release-staging/*.zip
+            release-staging/*.zip.sha256
+            release-staging/release-notes.md
+          if-no-files-found: error
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+
+      - name: Re-verify ZIP checksum after artifact transfer
+        working-directory: release
+        run: sha256sum -c ./*.zip.sha256
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release/release-notes.md \
+            release/*.zip release/*.zip.sha256

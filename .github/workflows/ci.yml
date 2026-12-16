@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Read-only AST guard
+        run: pnpm check:readonly
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+      - name: Production build
+        run: pnpm build
+
+      - name: Verify manifest, CSP, theme-init.js, and built AST
+        run: pnpm check:manifest
+
+      - name: Verify bundle budget
+        run: pnpm check:bundle
+
+      - name: Install Chromium for extension E2E
+        run: pnpm exec playwright-core install chromium --with-deps
+
+      - name: Production extension E2E smoke test
+        run: pnpm test:e2e
+
+      # Perf budgets: absolute-threshold warnings only (::warning::), never blocks the PR
+      - name: Perf bench (warn-only)
+        continue-on-error: true
+        run: pnpm bench:ci
+
+  # Windows is not part of the manual signoff matrix for v0.2.0 (known risk, see CHANGELOG);
+  # this smoke job only proves install + build + manifest checks + extension launch work there.
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Production build
+        run: pnpm build
+
+      - name: Verify manifest, CSP, theme-init.js, and built AST
+        run: pnpm check:manifest
+
+      - name: Install Chromium
+        run: pnpm exec playwright-core install chromium
+
+      - name: Extension launch smoke test
+        run: node tests/e2e/m1-extension.mjs --smoke

@@ -1,0 +1,50 @@
+{
+  "name": "bookmark-native",
+  "version": "0.2.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "description": "A calm, local-first Chrome desktop new tab powered by native bookmarks.",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "zip": "wxt zip",
+    "postinstall": "wxt prepare",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "check:readonly": "node scripts/check-readonly.mjs",
+    "check:manifest": "node scripts/assert-manifest.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "test:unit": "vitest run",
+    "test:e2e": "node tests/e2e/m1-extension.mjs",
+    "verify": "pnpm typecheck && pnpm lint && pnpm check:readonly && pnpm test:unit && pnpm build && pnpm check:manifest && pnpm check:bundle && pnpm test:e2e",
+    "package:release": "node scripts/package-release.mjs",
+    "bench": "node tests/perf/bench.mjs",
+    "bench:ci": "node tests/perf/bench.mjs --ci --datasets real100,mixed1k,edge"
+  },
+  "dependencies": {
+    "pinyin-pro": "^3.29.5",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.25.0",
+    "@types/chrome": "^0.1.25",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@wxt-dev/module-react": "^1.1.5",
+    "eslint": "^9.25.0",
+    "jsdom": "^26.1.0",
+    "parse5": "^8.1.1",
+    "playwright-core": "^1.52.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.31.0",
+    "vitest": "^3.1.2",
+    "wxt": "^0.20.7"
+  }
+}
