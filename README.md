@@ -2,6 +2,8 @@
 
 把 Chrome 原生书签做成新标签页：打开就能看到书签，按 `/` 敲拼音、首字母或域名就能搜。不另建书签库，不联网，也不改你的书签。
 
+**[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/bookmark-native/gonchlbfbehkkfbghbdiooljmdenjfle)**
+
 ![浅色主页](./store/images/screenshot-1-home-light.png)
 
 | 深色主题 | 全拼与首字母混输 |
@@ -38,12 +40,16 @@
 
 ## 安装
 
-需要桌面版 Chrome 134 及以上，界面只有简体中文。扩展暂未上架 Chrome 应用商店，目前需要手动加载：
+需要桌面版 Chrome 134 及以上，界面只有简体中文。
+
+直接从 [Chrome 应用商店](https://chromewebstore.google.com/detail/bookmark-native/gonchlbfbehkkfbghbdiooljmdenjfle) 安装，商店版会自动更新。
+
+也可以手动加载：
 
 1. 到 [Releases](https://github.com/zcp1997/chrome-nativemark/releases) 下载 `bookmark-native-<版本>-chrome.zip`（可用 `.sha256` 校验）解压到固定目录，或按文末「开发」从源码构建到 `.output/chrome-mv3`。
 2. 打开 `chrome://extensions`，开启「开发者模式」，点「加载已解压的扩展程序」选中该目录。
 
-以后换成商店版本时，扩展 ID 会变，主题、首页目录等偏好需要重设一次，书签不受影响。
+手动加载的版本和商店版本扩展 ID 不同，从一个换到另一个时，主题、首页目录等偏好需要重设一次，书签不受影响。
 
 ## 快捷键
 
